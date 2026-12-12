@@ -310,15 +310,20 @@ def main(argv=None):
             evaluation["monotonic_started_ns"] = monotonic_started
             evaluation["monotonic_ended_ns"] = time.monotonic_ns()
             evaluation["boot_uuid"] = boot
-            enumeration = enumerate_window(args.audio_list_bin, args.enumeration_timeout,
-                                           args.evidence_dir, len(windows))
+            if evaluation["status"] == "PASS":
+                enumeration = enumerate_window(args.audio_list_bin, args.enumeration_timeout,
+                                               args.evidence_dir, len(windows))
+                if enumeration["status"] not in ("PASS", "NOT_CONFIGURED"):
+                    evaluation["violations"].append("core_audio_enumeration")
+                    evaluation["status"] = ("INFRA_ERROR" if enumeration["status"] in
+                                             ("HUNG", "SIGNALED", "INFRA_ERROR") else "FAIL")
+            else:
+                enumeration = {"status": "SKIPPED", "reason": "unhealthy_cpu_window"}
             evaluation["enumeration"] = enumeration
-            if enumeration["status"] not in ("PASS", "NOT_CONFIGURED"):
-                evaluation["violations"].append("core_audio_enumeration")
-                evaluation["status"] = ("INFRA_ERROR" if enumeration["status"] in
-                                         ("HUNG", "SIGNALED", "INFRA_ERROR") else "FAIL")
             windows.append(evaluation)
             samples.extend(bucket)
+            if evaluation["status"] != "PASS":
+                break
         result = evaluate_samples(samples, {"core_audio": args.threshold,
                                             "total": args.total_threshold,
                                             "global_idle": args.min_idle_pct}, idle_samples)

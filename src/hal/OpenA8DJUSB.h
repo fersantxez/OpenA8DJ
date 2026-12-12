@@ -100,7 +100,7 @@ bool OpenA8DJUSBStart(double sampleRate);
 bool OpenA8DJUSBEnsureOpen(double sampleRate);
 bool OpenA8DJUSBDevicePresent(void);
 bool OpenA8DJUSBSetSampleRate(double sampleRate);
-void OpenA8DJUSBStop(void);
+bool OpenA8DJUSBStop(void);
 void OpenA8DJUSBClose(void);
 bool OpenA8DJUSBGetClockAnchor(OpenA8DJUSBClockAnchor *outAnchor);
 bool OpenA8DJUSBGetDiagnostics(OpenA8DJUSBDiagnostics *outDiagnostics);

@@ -215,7 +215,13 @@ evaluate() {
   local stale_rc=0
   local infra_reason=""
   health_check || health_rc=$?
-  enumeration_check || enum_rc=$?
+  if [ "$health_rc" -eq 0 ]; then
+    enumeration_check || enum_rc=$?
+  else
+    enum_rc=1
+    printf 'core_audio_enumeration=SKIPPED\nreason=audio_stack_health_failed\n' > "$run_dir/audio-list-status.txt"
+    printf '{"status":"SKIPPED","reason":"audio_stack_health_failed"}\n' > "$run_dir/audio-list-status.json"
+  fi
   if [ "$top_rc" != "0" ] || [ -z "$idle_pct" ]; then
     infra_reason="top_probe_failed_or_missing_idle"
   elif { [ "$health_rc" != "0" ] && [ "$health_rc" != "1" ]; } || [ "$enum_rc" = "2" ]; then

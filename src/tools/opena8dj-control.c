@@ -11,6 +11,7 @@
 #include <ctype.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -978,6 +979,15 @@ static int ConnectSocket(void)
 {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
+
+    const struct timeval timeout = { .tv_sec = 2 };
+    const int noSigPipe = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe)) != 0) {
+        close(fd);
+        return -1;
+    }
 
     struct sockaddr_un address;
     memset(&address, 0, sizeof(address));
@@ -2069,7 +2079,8 @@ static void Usage(const char *argv0)
     fprintf(stderr, "  %s input-stats\n", argv0);
     fprintf(stderr, "  %s stream-stats\n", argv0);
     fprintf(stderr, "  %s transfer-ledger [count] [--from sequence] [--all]\n", argv0);
-    fprintf(stderr, "    Set OPENA8DJ_CONTROL_NO_WAKE=1 to read without starting Core Audio.\n");
+    fprintf(stderr, "    Stats and transfer ledger commands only connect to an existing bridge.\n");
+    fprintf(stderr, "    Set OPENA8DJ_CONTROL_NO_WAKE=1 to prevent other commands from starting audio.\n");
     fprintf(stderr, "  %s list-profiles\n", argv0);
     fprintf(stderr, "  %s export-config [path]\n", argv0);
     fprintf(stderr, "  %s import-config path\n", argv0);
@@ -2097,7 +2108,11 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    bool allowWake = !EnvFlagEnabled("OPENA8DJ_CONTROL_NO_WAKE");
+    bool diagnostics = argc >= 2 &&
+        (strcmp(argv[1], "input-stats") == 0 ||
+         strcmp(argv[1], "stream-stats") == 0 ||
+         strcmp(argv[1], "transfer-ledger") == 0);
+    bool allowWake = !diagnostics && !EnvFlagEnabled("OPENA8DJ_CONTROL_NO_WAKE");
     int fd = -1;
     OpenA8DJControlPayload state;
     if (!ConnectAndReadState(allowWake, &fd, &state)) {

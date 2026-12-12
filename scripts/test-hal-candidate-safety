@@ -21,12 +21,12 @@ usage() {
 usage: scripts/test-hal-candidate-safety --candidate PATH [options]
 
 Safely loads an OpenA8DJ HAL bundle, verifies Core Audio can enumerate devices,
-and unloads the candidate by default. This is an install/reload safety gate,
+and restores the original bundle by default. This is an install/reload safety gate,
 not an audio-quality test.
 
 Options:
   --candidate PATH          Candidate OpenA8DJ.driver bundle to test
-  --cycles N                Number of install/restart/enumeration cycles (default: 1)
+  --cycles N                 Number of install/restart/enumeration cycles (default: 1)
   --leave-loaded            Leave candidate active after all cycles pass
   --wait SECONDS            Wait before health sampling in each cycle (default: 2)
   --enumeration-timeout S   Core Audio enumeration timeout (default: 5)
@@ -66,6 +66,11 @@ while [ "$#" -gt 0 ]; do
       exit 2 ;;
   esac
 done
+
+if ! [[ "$cycles" =~ ^[1-9][0-9]*$ ]]; then
+  echo "--cycles requires a positive integer" >&2
+  exit 2
+fi
 
 if [ -z "$candidate" ]; then
   usage >&2
@@ -121,28 +126,40 @@ required_device_check() {
   return 1
 }
 
-unload_active() {
-  local reason="$1"
-  if [ -d "$active_hal" ]; then
-    sudo -n mkdir -p "$disabled_hal"
-    local target="$disabled_hal/OpenA8DJ.driver.$reason-$(date +%Y%m%d-%H%M%S)"
-    sudo -n mv "$active_hal" "$target"
-    echo "$target"
-  fi
-}
+backup=""
+candidate_active=0
+keep_candidate=0
 
-recover_after_failure() {
-  local reason="$1"
-  unload_active "$reason" >> "$run_dir/unloaded-after-failure.txt" 2>&1 || true
-  "$ROOT/scripts/audio-stack-guard" \
-    --recover \
-    --unload-opena8dj \
-    --wait "$wait_seconds" \
-    --enumeration-timeout "$enumeration_timeout" \
-    --min-idle-pct "$min_idle_pct" \
-    --run-dir "$run_dir/recovery" \
-    > "$run_dir/recovery.log" 2>&1 || true
+cleanup() {
+  local result=$?
+  if [ "$keep_candidate" -eq 0 ]; then
+    if [ "$candidate_active" -eq 1 ] && [ ! -e "$staged" ] && [ -d "$active_hal" ]; then
+      if ! sudo -n mv "$active_hal" "$scratch/unvalidated.driver"; then
+        echo "rollback=FAIL candidate_still_on_disk=$active_hal" >&2
+        result=1
+      fi
+    fi
+    if [ -n "$backup" ] && [ -d "$backup" ]; then
+      if [ -e "$active_hal" ] || ! sudo -n mv "$backup" "$active_hal"; then
+        echo "rollback=FAIL original_bundle=$backup" >&2
+        result=1
+      else
+        echo "rollback=bundle_restored_without_restarting_coreaudio"
+      fi
+    fi
+  fi
+  opena8dj_release_hardware_lock
+  return "$result"
 }
+# Restoration after a failure is filesystem-only. A failed guard must not cause another restart.
+trap 'cleanup; exit $?' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if pgrep -ix Traktor >/dev/null; then
+  echo "preflight=FAIL reason=traktor_running"
+  exit 1
+fi
 
 {
   echo "candidate=$candidate"
@@ -164,53 +181,66 @@ if ! run_guard "$run_dir/preflight-guard"; then
   exit 1
 fi
 
+sudo -n mkdir -p "$disabled_hal"
+scratch="$(sudo -n mktemp -d "$disabled_hal/safety.XXXXXXXX")"
+sudo -n chmod 755 "$scratch"
+staged="$scratch/staged.driver"
+sudo -n ditto "$candidate" "$staged"
+if ! codesign --verify --strict "$staged" > "$run_dir/staged-signature.log" 2>&1; then
+  sudo -n xattr -cr "$staged"
+  sudo -n codesign --force --sign - --timestamp=none "$staged" >> "$run_dir/staged-signature.log" 2>&1
+  codesign --verify --strict "$staged" >> "$run_dir/staged-signature.log" 2>&1
+fi
+shasum -a 256 "$staged/Contents/MacOS/OpenA8DJHAL" > "$run_dir/staged-hash.txt"
+if [ -e "$active_hal" ]; then
+  backup="$scratch/original.driver"
+  sudo -n mv "$active_hal" "$backup"
+fi
+printf 'backup=%s\n' "${backup:-none}" >> "$run_dir/manifest.txt"
+
 for cycle in $(seq 1 "$cycles"); do
   cycle_dir="$run_dir/cycle-$cycle"
   mkdir -p "$cycle_dir"
   echo "cycle=$cycle" | tee "$cycle_dir/status.txt"
 
-  unload_active "pre-safety-cycle-$cycle" > "$cycle_dir/pre-existing-active-moved.txt" 2>&1 || true
-  sudo -n mkdir -p /Library/Audio/Plug-Ins/HAL
-  sudo -n cp -R "$candidate" "$active_hal"
-  sudo -n xattr -cr "$active_hal" 2>/dev/null || true
-  sudo -n codesign --force --sign - --timestamp=none "$active_hal" \
-    > "$cycle_dir/codesign.log" 2>&1
-
-  sudo -n killall coreaudiod 2>/dev/null || true
-  sleep 5
-
-  if ! run_guard "$cycle_dir/guard"; then
-    echo "cycle=$cycle result=FAIL" | tee -a "$run_dir/summary.txt"
-    cat "$cycle_dir/guard.log" >> "$run_dir/summary.txt" 2>/dev/null || true
-    recover_after_failure "rejected-safety-cycle-$cycle"
-    exit 1
-  fi
-  if ! required_device_check "$cycle_dir/guard"; then
-    echo "cycle=$cycle result=FAIL reason=required_device_missing" | tee -a "$run_dir/summary.txt"
-    cat "$cycle_dir/guard/required-device-status.txt" >> "$run_dir/summary.txt" 2>/dev/null || true
-    cat "$cycle_dir/guard/audio-list.txt" >> "$run_dir/summary.txt" 2>/dev/null || true
-    recover_after_failure "rejected-missing-device-cycle-$cycle"
+  candidate_active=1
+  sudo -n mv "$staged" "$active_hal"
+  sudo -n killall coreaudiod
+  if ! run_guard "$cycle_dir/guard" || ! required_device_check "$cycle_dir/guard"; then
+    echo "cycle=$cycle result=FAIL reason=loaded_guard" | tee -a "$run_dir/summary.txt"
+    cat "$cycle_dir/guard.log" >> "$run_dir/summary.txt"
     exit 1
   fi
 
-  shasum -a 256 "$active_hal/Contents/MacOS/OpenA8DJHAL" \
-    > "$cycle_dir/installed-hash.txt" 2>&1 || true
-  defaults read "$active_hal/Contents/Info" CFBundleShortVersionString \
-    > "$cycle_dir/installed-version.txt" 2>&1 || true
-  defaults read "$active_hal/Contents/Info" CFBundleVersion \
-    > "$cycle_dir/installed-build.txt" 2>&1 || true
+  shasum -a 256 "$active_hal/Contents/MacOS/OpenA8DJHAL" > "$cycle_dir/installed-hash.txt"
+  if [ "$cycle" = "$cycles" ] && [ "$leave_loaded" = "1" ]; then
+    keep_candidate=1
+    break
+  fi
 
-  if [ "$cycle" != "$cycles" ] || [ "$leave_loaded" != "1" ]; then
-    unload_active "passed-safety-cycle-$cycle" > "$cycle_dir/unloaded-after-pass.txt" 2>&1 || true
-    sudo -n killall coreaudiod 2>/dev/null || true
-    sleep 5
-    run_guard "$cycle_dir/post-unload-guard" || {
-      echo "cycle=$cycle post_unload=FAIL" | tee -a "$run_dir/summary.txt"
-      recover_after_failure "post-unload-recovery-$cycle"
-      exit 1
-    }
+  sudo -n mv "$active_hal" "$staged"
+  candidate_active=0
+  sudo -n killall coreaudiod
+  if ! run_guard "$cycle_dir/post-unload-guard"; then
+    echo "cycle=$cycle result=FAIL reason=unloaded_guard" | tee -a "$run_dir/summary.txt"
+    cat "$cycle_dir/post-unload-guard.log" >> "$run_dir/summary.txt"
+    exit 1
+  fi
+  if [ -n "$required_device_uid" ] &&
+     grep -Fq "uid=$required_device_uid" "$cycle_dir/post-unload-guard/audio-list.txt"; then
+    echo "cycle=$cycle result=FAIL reason=device_still_enumerated" | tee -a "$run_dir/summary.txt"
+    exit 1
   fi
 done
+
+if [ "$keep_candidate" = "0" ] && [ -n "$backup" ]; then
+  sudo -n mv "$backup" "$active_hal"
+  sudo -n killall coreaudiod
+  if ! run_guard "$run_dir/restored-guard" || ! required_device_check "$run_dir/restored-guard"; then
+    echo "restore=FAIL reason=restored_guard" | tee -a "$run_dir/summary.txt"
+    exit 1
+  fi
+fi
 
 {
   echo "hal_candidate_safety=PASS"

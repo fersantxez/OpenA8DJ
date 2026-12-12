@@ -2228,10 +2228,10 @@ static atomic_bool gInputDecodeEnabledPreference = ATOMIC_VAR_INIT(true);
 @class OpenA8DJIsoTransfer;
 
 @interface OpenA8DJUSBEngine : NSObject
-@property(nonatomic) double sampleRate;
+@property(nonatomic, readonly) double sampleRate;
 - (instancetype)initWithSampleRate:(double)sampleRate;
 - (BOOL)start;
-- (BOOL)isStreaming;
+- (BOOL)configureIdleSampleRate:(double)sampleRate;
 - (BOOL)ensureOpen;
 - (BOOL)stop;
 - (BOOL)close;
@@ -2481,6 +2481,8 @@ static uint64_t PlaybackPayloadDigest(const void *bytes, NSUInteger length)
 #endif
 
 @implementation OpenA8DJUSBEngine {
+    _Atomic double _sampleRate;
+    dispatch_group_t _ep1Reads;
     dispatch_queue_t _queue;
     dispatch_queue_t _ep1Queue;
     dispatch_queue_t _ipcQueue;
@@ -2620,6 +2622,7 @@ static uint64_t PlaybackPayloadDigest(const void *bytes, NSUInteger length)
     atomic_bool _running;
     atomic_bool _streaming;
     atomic_bool _retirementUnsafe;
+    atomic_uint_fast64_t _streamGeneration;
     atomic_uint _captureTransfersInFlight;
     pthread_mutex_t _bulkOutMutex;
     pthread_mutex_t _ep1Mutex;
@@ -2659,10 +2662,12 @@ static uint64_t PlaybackPayloadDigest(const void *bytes, NSUInteger length)
 {
     self = [super init];
     if (self != nil) {
-        _sampleRate = sampleRate;
+        atomic_init(&_sampleRate, sampleRate);
+        _ep1Reads = dispatch_group_create();
         atomic_init(&_running, false);
         atomic_init(&_streaming, false);
         atomic_init(&_retirementUnsafe, false);
+        atomic_init(&_streamGeneration, 0);
         atomic_init(&_captureTransfersInFlight, 0);
         atomic_init(&_ipcActiveHandlers, 0);
         atomic_init(&_inputSwapMask, 0);
@@ -2814,6 +2819,11 @@ static uint64_t PlaybackPayloadDigest(const void *bytes, NSUInteger length)
 #endif
     }
     return self;
+}
+
+- (double)sampleRate
+{
+    return atomic_load(&_sampleRate);
 }
 
 - (void)dealloc
@@ -3386,14 +3396,14 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 #endif
 }
 
-- (BOOL)setAudioParams
+- (BOOL)setAudioParamsForRate:(double)sampleRate
 {
-    int rateCode = SampleRateCode(_sampleRate);
+    int rateCode = SampleRateCode(sampleRate);
     if (rateCode < 0) {
-        USBTrace("unsupported sample rate %.0f", _sampleRate);
+        USBTrace("unsupported sample rate %.0f", sampleRate);
         return NO;
     }
-    uint16_t bpp = CalculateBytesPerPacket(&_spec, _sampleRate);
+    uint16_t bpp = CalculateBytesPerPacket(&_spec, sampleRate);
     return [self sendAudioParamsWithRateCode:(uint8_t)rateCode
                                        depth:2
                               bytesPerPacket:bpp
@@ -5034,11 +5044,15 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 
 - (BOOL)ensureOpen
 {
+    if (atomic_load(&_retirementUnsafe)) {
+        USBTrace("USB reopen refused because an earlier session did not drain");
+        return NO;
+    }
     if (atomic_load(&_running)) {
         return YES;
     }
-    if (atomic_load(&_retirementUnsafe)) {
-        USBTrace("USB reopen refused because an earlier session did not drain");
+    // The command reader may have stopped after a timeout while USB was open.
+    if ((_device != nil || _interface != nil) && ![self close]) {
         return NO;
     }
     if (![self openUSB]) {
@@ -5058,7 +5072,8 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
         return NO;
     }
     [self resetAudioParamsBeforeStream];
-    if (![self setAudioParams]) {
+    if (![self setAudioParamsForRate:_sampleRate]) {
+        [self close];
         return NO;
     }
     [self resetStreamStats];
@@ -5166,6 +5181,7 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
     }
 #endif
 
+    atomic_fetch_add(&_streamGeneration, 1);
     atomic_store(&_streaming, true);
     [self startStreamKeepalive];
     __weak OpenA8DJUSBEngine *weakSelf = self;
@@ -5176,9 +5192,24 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
     return YES;
 }
 
-- (BOOL)isStreaming
+- (BOOL)configureIdleSampleRate:(double)sampleRate
 {
-    return atomic_load(&_streaming);
+    if (atomic_load(&_streaming) || atomic_load(&_retirementUnsafe)) {
+        return NO;
+    }
+    if (fabs(_sampleRate - sampleRate) <= 0.5) {
+        return YES;
+    }
+    // If the engine is closed, StartIO will configure the device before streaming.
+    if (!atomic_load(&_running) || [self setAudioParamsForRate:sampleRate]) {
+        _sampleRate = sampleRate;
+        return YES;
+    }
+
+    // The firmware may have applied the command even if the reply was lost.
+    // Retire the transport so a later StartIO configures it from scratch.
+    [self close];
+    return NO;
 }
 
 - (BOOL)waitForTransfersToDrain
@@ -5222,17 +5253,23 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
         }
         return drained;
     }
+    atomic_fetch_add(&_streamGeneration, 1);
     [self stopStreamKeepalive];
-    [_capturePipe abortWithError:nil];
-    [_playbackPipe abortWithError:nil];
-    if (![self waitForQueueRetirement:_queue name:"usb"]) {
+
+    // Finish any submit already running before aborting outstanding requests.
+    if (![self waitForQueueRetirement:_queue name:"usb-submit"]) {
         atomic_store(&_retirementUnsafe, true);
-        USBTrace("USB stop retained resources because worker queue did not retire");
         return NO;
     }
-    if (![self waitForTransfersToDrain]) {
+    BOOL captureAborted = _capturePipe == nil ||
+        [_capturePipe abortWithOption:IOUSBHostAbortOptionAsynchronous error:nil];
+    BOOL playbackAborted = _playbackPipe == nil ||
+        [_playbackPipe abortWithOption:IOUSBHostAbortOptionAsynchronous error:nil];
+    if (!captureAborted || !playbackAborted ||
+        ![self waitForTransfersToDrain] ||
+        ![self waitForQueueRetirement:_queue name:"usb-completion"]) {
         atomic_store(&_retirementUnsafe, true);
-        USBTrace("USB stop bounded out with transfers still in flight; retaining session resources");
+        USBTrace("USB stop could not confirm retirement; retaining session resources");
         return NO;
     }
 #if OPENA8DJ_HAL_PREPARED_USB_SUBMIT_RUNTIME
@@ -5257,8 +5294,8 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
     atomic_store(&_running, false);
     pthread_mutex_unlock(&_ipcClientsMutex);
     [self stopIPCServer];
-    [_bulkInPipe abortWithError:nil];
-    [_bulkOutPipe abortWithError:nil];
+    [_bulkInPipe abortWithOption:IOUSBHostAbortOptionAsynchronous error:nil];
+    [_bulkOutPipe abortWithOption:IOUSBHostAbortOptionAsynchronous error:nil];
     if (![self waitForQueueRetirement:_ipcQueue name:"ipc-server"] ||
         ![self waitForQueueRetirement:_ep1Queue name:"ep1"]) {
         atomic_store(&_retirementUnsafe, true);
@@ -5276,6 +5313,12 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
         USBTrace("USB close retained IPC resources because client handlers did not retire");
         return NO;
     }
+    // After the EP1 loop exits, no new bulk reads can enter this group.
+    if (dispatch_group_wait(_ep1Reads, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) != 0) {
+        atomic_store(&_retirementUnsafe, true);
+        USBTrace("USB close retained resources because an EP1 read did not complete");
+        return NO;
+    }
     [self closeUSB];
     USBTrace("USB engine closed");
     return YES;
@@ -5283,10 +5326,6 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 
 - (void)closeUSB
 {
-    [_capturePipe abortWithError:nil];
-    [_playbackPipe abortWithError:nil];
-    [_bulkInPipe abortWithError:nil];
-    [_bulkOutPipe abortWithError:nil];
     [_interface destroy];
     [_device destroy];
     _capturePipe = nil;
@@ -5405,6 +5444,8 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
             __block IOReturn readStatus = kIOReturnInvalid;
             __block NSUInteger readBytes = 0;
             NSError *error = nil;
+            dispatch_group_t pendingReads = _ep1Reads;
+            dispatch_group_enter(pendingReads);
             BOOL queued = [_bulkInPipe enqueueIORequestWithData:inData
                                               completionTimeout:1.0
                                                           error:&error
@@ -5412,8 +5453,10 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
                                                   readStatus = status;
                                                   readBytes = bytesTransferred;
                                                   dispatch_semaphore_signal(readDone);
+                                                  dispatch_group_leave(pendingReads);
                                               }];
             if (!queued) {
+                dispatch_group_leave(pendingReads);
                 if (atomic_load(&_running)) {
                     USBTrace("EP1 read queue failed: %s", NSErrorText(error));
                 }
@@ -5928,6 +5971,7 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
         return;
     }
 
+    uint_fast64_t generation = atomic_load(&_streamGeneration);
     uint32_t requests[kCaptureIsoFramesPerTransfer];
     for (uint32_t frame = 0; frame < kCaptureIsoFramesPerTransfer; frame++) {
         requests[frame] = kIsoBytesPerFrame;
@@ -6020,7 +6064,10 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
             __weak OpenA8DJUSBEngine *weakSelf = self;
 #endif
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1000000), _queue, ^{
-                [weakSelf queueCaptureTransfer];
+                OpenA8DJUSBEngine *engine = weakSelf;
+                if (engine != nil && atomic_load(&engine->_streamGeneration) == generation) {
+                    [engine queueCaptureTransfer];
+                }
             });
         }
         return;
@@ -7408,16 +7455,10 @@ bool OpenA8DJUSBStart(double sampleRate)
     pthread_mutex_lock(&gEngineMutex);
     if (gEngine == nil) {
         gEngine = [[OpenA8DJUSBEngine alloc] initWithSampleRate:sampleRate];
-    } else if (fabs(gEngine.sampleRate - sampleRate) > 0.5) {
-        if (![gEngine close]) {
-            pthread_mutex_unlock(&gEngineMutex);
-            return false;
-        }
-        gEngine = nil;
-        gEngine = [[OpenA8DJUSBEngine alloc] initWithSampleRate:sampleRate];
     }
-    gEngine.sampleRate = sampleRate;
-    BOOL ok = [gEngine start];
+    BOOL ok = gEngine != nil &&
+        (fabs(gEngine.sampleRate - sampleRate) <= 0.5 ||
+         [gEngine configureIdleSampleRate:sampleRate]) && [gEngine start];
     pthread_mutex_unlock(&gEngineMutex);
     return ok;
 }
@@ -7425,25 +7466,8 @@ bool OpenA8DJUSBStart(double sampleRate)
 bool OpenA8DJUSBSetSampleRate(double sampleRate)
 {
     pthread_mutex_lock(&gEngineMutex);
-    if (gEngine == nil) {
-        gEngine = [[OpenA8DJUSBEngine alloc] initWithSampleRate:sampleRate];
-        pthread_mutex_unlock(&gEngineMutex);
-        return true;
-    }
-
-    if (fabs(gEngine.sampleRate - sampleRate) <= 0.5) {
-        pthread_mutex_unlock(&gEngineMutex);
-        return true;
-    }
-
-    BOOL wasStreaming = [gEngine isStreaming];
-    if (![gEngine close]) {
-        pthread_mutex_unlock(&gEngineMutex);
-        return false;
-    }
-    gEngine = nil;
-    gEngine = [[OpenA8DJUSBEngine alloc] initWithSampleRate:sampleRate];
-    BOOL ok = !wasStreaming || [gEngine start];
+    BOOL ok = gEngine == nil ||
+        ([gEngine stop] && [gEngine configureIdleSampleRate:sampleRate]);
     pthread_mutex_unlock(&gEngineMutex);
     return ok;
 }
@@ -7454,8 +7478,8 @@ bool OpenA8DJUSBEnsureOpen(double sampleRate)
     if (gEngine == nil) {
         gEngine = [[OpenA8DJUSBEngine alloc] initWithSampleRate:sampleRate];
     }
-    gEngine.sampleRate = sampleRate;
-    BOOL ok = [gEngine ensureOpen];
+    BOOL ok = gEngine != nil && [gEngine configureIdleSampleRate:sampleRate] &&
+        [gEngine ensureOpen];
     pthread_mutex_unlock(&gEngineMutex);
     return ok;
 }
@@ -7491,11 +7515,12 @@ bool OpenA8DJUSBApplyPlaybackProfile(void)
     return [engine applyPlaybackProfileDefaults];
 }
 
-void OpenA8DJUSBStop(void)
+bool OpenA8DJUSBStop(void)
 {
     pthread_mutex_lock(&gEngineMutex);
-    [gEngine stop];
+    BOOL stopped = gEngine == nil || [gEngine stop];
     pthread_mutex_unlock(&gEngineMutex);
+    return stopped;
 }
 
 void OpenA8DJUSBClose(void)

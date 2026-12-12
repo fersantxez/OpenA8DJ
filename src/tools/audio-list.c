@@ -98,6 +98,11 @@ int main(void)
         return 2;
     }
 
+    if (dataSize == 0 || dataSize % sizeof(AudioObjectID) != 0) {
+        fprintf(stderr, "Core Audio no devolvió una lista válida de dispositivos.\n");
+        return 5;
+    }
+
     UInt32 count = dataSize / (UInt32)sizeof(AudioObjectID);
     AudioObjectID *devices = (AudioObjectID *)calloc(count, sizeof(AudioObjectID));
     if (devices == NULL) {
@@ -119,6 +124,13 @@ int main(void)
         return 4;
     }
 
+    if (dataSize == 0 || dataSize % sizeof(AudioObjectID) != 0 ||
+        dataSize / sizeof(AudioObjectID) > count) {
+        fprintf(stderr, "Core Audio no devolvió una lista válida de dispositivos.\n");
+        free(devices);
+        return 5;
+    }
+    count = dataSize / (UInt32)sizeof(AudioObjectID);
     printf("Dispositivos Core Audio: %u\n", count);
     for (UInt32 i = 0; i < count; i++) {
         CFStringRef name = NULL;

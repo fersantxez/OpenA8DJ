@@ -136,9 +136,9 @@ static const CFStringRef kManufacturer = CFSTR("OpenA8DJ");
 
 static AudioServerPlugInHostRef gHost = NULL;
 static atomic_uint gRefCount = 1;
-static Float64 gSampleRate = 48000.0;
+static _Atomic Float64 gSampleRate = 48000.0;
 static UInt32 gBufferFrames = kOpenA8DJPreferredBufferFrames;
-static UInt32 gRunningClients = 0;
+static _Atomic UInt32 gRunningClients = 0;
 enum { kOpenA8DJMaxClients = 64 };
 typedef struct {
     UInt32 clientID;
@@ -177,7 +177,9 @@ enum {
 };
 
 static atomic_uint gExpectedOutputStreamMask = kOpenA8DJAllOutputStreamMask;
+#if !OPENA8DJ_BACKGROUND_WARM_OPEN && !OPENA8DJ_BACKGROUND_PREOPEN_ON_INIT
 static const useconds_t kOpenA8DJStopGraceUsec = OPENA8DJ_STOP_GRACE_USEC;
+#endif
 
 #if OPENA8DJ_ENABLE_STREAM_USAGE_PROPERTY
 typedef struct {
@@ -1283,7 +1285,7 @@ static void ScheduleBackgroundWarmOpen(void)
         atomic_store(&gDevicePresent, OpenA8DJUSBDevicePresent());
     }
 }
-#else
+#elif !OPENA8DJ_BACKGROUND_PREOPEN_ON_INIT
 static void *DelayedCloseThread(void *arg)
 {
     unsigned int generation = (unsigned int)(uintptr_t)arg;
@@ -1292,14 +1294,9 @@ static void *DelayedCloseThread(void *arg)
     if (gRunningClients == 0 && atomic_load(&gStopGeneration) == generation) {
         FlushOutputCycle();
         OpenA8DJUSBSetInputDecodeActive(false);
-#if OPENA8DJ_BACKGROUND_PREOPEN_ON_INIT
-        atomic_store(&gDevicePresent, OpenA8DJUSBDevicePresent());
-        Trace("StopIO USB kept open after grace");
-#else
         OpenA8DJUSBClose();
         atomic_store(&gDevicePresent, OpenA8DJUSBDevicePresent());
         Trace("StopIO USB closed after grace");
-#endif
     }
     pthread_mutex_unlock(&gIOMutex);
     return NULL;
@@ -1313,14 +1310,9 @@ static void ScheduleDelayedClose(void)
         pthread_detach(thread);
     } else {
         OpenA8DJUSBSetInputDecodeActive(false);
-#if OPENA8DJ_BACKGROUND_PREOPEN_ON_INIT
-        atomic_store(&gDevicePresent, OpenA8DJUSBDevicePresent());
-        Trace("StopIO USB kept open after grace thread failure");
-#else
         OpenA8DJUSBClose();
         atomic_store(&gDevicePresent, OpenA8DJUSBDevicePresent());
         Trace("StopIO USB closed immediately after grace thread failure");
-#endif
     }
 }
 #endif
@@ -1521,21 +1513,26 @@ static OpenA8DJClientState *ClientStateForID(UInt32 clientID, bool create)
     return NULL;
 }
 
-static void StopAfterLastClientLocked(void)
+static bool StopAfterLastClientLocked(void)
 {
     FlushOutputCycle();
     OpenA8DJUSBSetInputDecodeActive(false);
 #if OPENA8DJ_STOP_ISOC_ON_STOP
-    OpenA8DJUSBStop();
+    if (!OpenA8DJUSBStop()) {
+        StopClock();
+        atomic_store(&gDevicePresent, false);
+        return false;
+    }
 #endif
     StopClock();
 #if OPENA8DJ_BACKGROUND_WARM_OPEN
     OpenA8DJUSBClose();
     atomic_store(&gDevicePresent, OpenA8DJUSBDevicePresent());
     ScheduleBackgroundWarmOpen();
-#else
+#elif !OPENA8DJ_BACKGROUND_PREOPEN_ON_INIT
     ScheduleDelayedClose();
 #endif
+    return true;
 }
 
 static OSStatus STDMETHODCALLTYPE OpenA8DJ_AddDeviceClient(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, const AudioServerPlugInClientInfo *inClientInfo)
@@ -1554,15 +1551,18 @@ static OSStatus STDMETHODCALLTYPE OpenA8DJ_RemoveDeviceClient(AudioServerPlugInD
     if (inDeviceObjectID != kOpenA8DJDeviceObjectID || inClientInfo == NULL) return kAudioHardwareBadDeviceError;
     pthread_mutex_lock(&gIOMutex);
     OpenA8DJClientState *client = ClientStateForID(inClientInfo->mClientID, false);
+    bool stopped = true;
     if (client != NULL) {
         UInt32 withdrawn = client->startDepth;
         client->startDepth = 0;
         client->active = false;
         gRunningClients = withdrawn > gRunningClients ? 0 : gRunningClients - withdrawn;
-        if (gRunningClients == 0 && withdrawn > 0) StopAfterLastClientLocked();
+        if (gRunningClients == 0 && withdrawn > 0) {
+            stopped = StopAfterLastClientLocked();
+        }
     }
     pthread_mutex_unlock(&gIOMutex);
-    return kAudioHardwareNoError;
+    return stopped ? kAudioHardwareNoError : kAudioHardwareUnspecifiedError;
 }
 
 static OSStatus STDMETHODCALLTYPE OpenA8DJ_PerformDeviceConfigurationChange(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, UInt64 inChangeAction, void *inChangeInfo)
@@ -1573,18 +1573,29 @@ static OSStatus STDMETHODCALLTYPE OpenA8DJ_PerformDeviceConfigurationChange(Audi
         return kAudioHardwareBadDeviceError;
     }
     if (inChangeAction == kOpenA8DJConfigChangeSampleRate) {
-        Float64 newRate = 0.0;
+        pthread_mutex_lock(&gIOMutex);
         pthread_mutex_lock(&gClockMutex);
-        newRate = gPendingSampleRate;
+        Float64 newRate = gPendingSampleRate;
         gPendingSampleRate = 0.0;
         pthread_mutex_unlock(&gClockMutex);
-        if (newRate > 0.0) {
-            ApplySampleRate(newRate);
-            if (gRunningClients > 0) {
-                (void)OpenA8DJUSBSetSampleRate(newRate);
+
+        OSStatus result = kAudioHardwareNoError;
+        if (newRate > 0.0 && newRate != gSampleRate) {
+            // CoreAudio stops clients before authorizing an I/O configuration change.
+            if (gRunningClients != 0) {
+                result = kAudioHardwareIllegalOperationError;
+            } else {
+                atomic_fetch_add(&gStopGeneration, 1);
+                if (OpenA8DJUSBSetSampleRate(newRate)) {
+                    ApplySampleRate(newRate);
+                } else {
+                    atomic_store(&gDevicePresent, false);
+                    result = kAudioHardwareUnspecifiedError;
+                }
             }
         }
-        return kAudioHardwareNoError;
+        pthread_mutex_unlock(&gIOMutex);
+        return result;
     }
     if (inChangeAction == kOpenA8DJConfigChangeBufferFrames) {
         UInt32 newSize = 0;
@@ -1899,9 +1910,11 @@ static OSStatus STDMETHODCALLTYPE OpenA8DJ_GetPropertyData(AudioServerPlugInDriv
                 return CopyScalar(ids, sizeof(AudioObjectID) * count, inDataSize, outDataSize, outData);
             }
         case kAudioDevicePropertyNominalSampleRate:
-        case kAudioDevicePropertyActualSampleRate:
-            Trace("Get sample rate %.0f", gSampleRate);
-            return CopyScalar(&gSampleRate, sizeof(gSampleRate), inDataSize, outDataSize, outData);
+        case kAudioDevicePropertyActualSampleRate: {
+            Float64 rate = atomic_load(&gSampleRate);
+            Trace("Get sample rate %.0f", rate);
+            return CopyScalar(&rate, sizeof(rate), inDataSize, outDataSize, outData);
+        }
         case kAudioDevicePropertyAvailableNominalSampleRates: {
             AudioValueRange rates[kOpenA8DJSupportedRateCount];
             FillRates(rates);
@@ -2023,14 +2036,22 @@ static OSStatus STDMETHODCALLTYPE OpenA8DJ_SetPropertyData(AudioServerPlugInDriv
         if (sameRate) {
             return kAudioHardwareNoError;
         }
-        if (gHost != NULL) {
-            return gHost->RequestDeviceConfigurationChange(gHost,
-                                                           kOpenA8DJDeviceObjectID,
-                                                           kOpenA8DJConfigChangeSampleRate,
-                                                           NULL);
+        if (gHost == NULL) {
+            return OpenA8DJ_PerformDeviceConfigurationChange(
+                inDriver, inObjectID, kOpenA8DJConfigChangeSampleRate, NULL);
         }
-        ApplySampleRate(newRate);
-        return kAudioHardwareNoError;
+        OSStatus result = gHost->RequestDeviceConfigurationChange(gHost,
+                                                                  kOpenA8DJDeviceObjectID,
+                                                                  kOpenA8DJConfigChangeSampleRate,
+                                                                  NULL);
+        if (result != kAudioHardwareNoError) {
+            pthread_mutex_lock(&gClockMutex);
+            if (gPendingSampleRate == newRate) {
+                gPendingSampleRate = 0.0;
+            }
+            pthread_mutex_unlock(&gClockMutex);
+        }
+        return result;
     }
     if (inAddress->mSelector == kAudioDevicePropertyBufferFrameSize ||
         inAddress->mSelector == kAudioDevicePropertyBufferSize) {
@@ -2125,16 +2146,16 @@ static OSStatus STDMETHODCALLTYPE OpenA8DJ_StopIO(AudioServerPlugInDriverRef inD
     if (inDeviceObjectID != kOpenA8DJDeviceObjectID) return kAudioHardwareBadDeviceError;
     pthread_mutex_lock(&gIOMutex);
     OpenA8DJClientState *client = ClientStateForID(inClientID, false);
+    bool stopped = true;
     if (client != NULL && client->startDepth > 0 && gRunningClients > 0) {
         client->startDepth--;
         gRunningClients--;
         if (gRunningClients == 0) {
-            StopAfterLastClientLocked();
-            Trace("StopIO USB close scheduled after grace");
+            stopped = StopAfterLastClientLocked();
         }
     }
     pthread_mutex_unlock(&gIOMutex);
-    return kAudioHardwareNoError;
+    return stopped ? kAudioHardwareNoError : kAudioHardwareUnspecifiedError;
 }
 
 static OSStatus STDMETHODCALLTYPE OpenA8DJ_GetZeroTimeStamp(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, UInt32 inClientID, Float64 *outSampleTime, UInt64 *outHostTime, UInt64 *outSeed)
