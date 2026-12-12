@@ -308,6 +308,15 @@ typedef struct OpenA8DJStreamStatsPayload {
     uint64_t preparedPlaybackRejectModulo;
     uint64_t preparedPlaybackRejectTransactionCountSum;
     uint64_t preparedPlaybackRejectDataBytesSum;
+    uint64_t captureRingWriteCalls;
+    uint64_t captureRingDroppedFrames;
+    uint64_t captureRingShortReadFrames;
+    uint64_t captureRingDepthAtRead;
+    uint64_t captureRingPeakDepthAtRead;
+    uint64_t captureRingTimedReads;
+    uint64_t captureRingAgeTicks;
+    uint64_t captureRingPeakAgeTicks;
+    double captureRingTicksPerSecond;
 } __attribute__((packed)) OpenA8DJStreamStatsPayload;
 
 typedef struct OpenA8DJTransferLedgerRequest {
@@ -1641,6 +1650,19 @@ static void PrintStreamStats(const OpenA8DJStreamStatsPayload *stats, size_t pay
            (unsigned long long)stats->outputTimelineResets,
            (unsigned long long)(STREAM_STATS_HAS_FIELD(payloadLength, outputLateWriteBatches) ? stats->outputLateWriteFrames : 0),
            (unsigned long long)(STREAM_STATS_HAS_FIELD(payloadLength, outputLateWriteBatches) ? stats->outputLateWriteBatches : 0));
+    if (STREAM_STATS_HAS_FIELD(payloadLength, captureRingTicksPerSecond) &&
+        stats->captureRingTicksPerSecond > 0.0) {
+        double msPerTick = 1000.0 / stats->captureRingTicksPerSecond;
+        printf("  capture-ring:           writes=%llu dropped=%llu short-read=%llu depth=%llu peak-depth=%llu timed-reads=%llu age-ms=%.3f peak-age-ms=%.3f\n",
+               (unsigned long long)stats->captureRingWriteCalls,
+               (unsigned long long)stats->captureRingDroppedFrames,
+               (unsigned long long)stats->captureRingShortReadFrames,
+               (unsigned long long)stats->captureRingDepthAtRead,
+               (unsigned long long)stats->captureRingPeakDepthAtRead,
+               (unsigned long long)stats->captureRingTimedReads,
+               stats->captureRingAgeTicks * msPerTick,
+               stats->captureRingPeakAgeTicks * msPerTick);
+    }
     printf("  output-level:           peak=%.6f near-clip=%llu clipped=%llu\n",
            stats->outputPeak,
            (unsigned long long)stats->outputNearClipSamples,

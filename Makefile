@@ -711,6 +711,14 @@ $(HAL_SMOKE): $(HAL_SMOKE_SRC)
 smoke-hal: $(HAL_BIN) $(HAL_SMOKE)
 	./$(HAL_SMOKE) $(HAL_BUNDLE)
 
+.PHONY: test-hal-capture-batch
+test-hal-capture-batch: build/hal-capture-batch
+	./build/hal-capture-batch
+
+build/hal-capture-batch: tests/hal-capture-batch.m src/hal/OpenA8DJUSB.m src/hal/OpenA8DJUSB.h
+	@mkdir -p build
+	xcrun clang -fobjc-arc -Wall -Wextra -Wpedantic -O2 $(HAL_FRAMEWORKS) -o $@ $<
+
 $(HAL_PARITY_SMOKE): $(HAL_PARITY_SMOKE_SRC)
 	@mkdir -p build
 	xcrun clang -Wall -Wextra -Wpedantic -O2 -framework CoreAudio -framework CoreFoundation -o $@ $<

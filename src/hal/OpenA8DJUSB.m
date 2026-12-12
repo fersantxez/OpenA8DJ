@@ -809,6 +809,15 @@ typedef struct OpenA8DJStreamStatsPayload {
     uint64_t preparedPlaybackRejectModulo;
     uint64_t preparedPlaybackRejectTransactionCountSum;
     uint64_t preparedPlaybackRejectDataBytesSum;
+    uint64_t captureRingWriteCalls;
+    uint64_t captureRingDroppedFrames;
+    uint64_t captureRingShortReadFrames;
+    uint64_t captureRingDepthAtRead;
+    uint64_t captureRingPeakDepthAtRead;
+    uint64_t captureRingTimedReads;
+    uint64_t captureRingAgeTicks;
+    uint64_t captureRingPeakAgeTicks;
+    double captureRingTicksPerSecond;
 } __attribute__((packed)) OpenA8DJStreamStatsPayload;
 
 typedef struct OpenA8DJOutputFillStats {
@@ -969,6 +978,17 @@ typedef struct CaiaqDeviceSpec {
     uint8_t dataAlignment;
 } __attribute__((packed)) CaiaqDeviceSpec;
 
+typedef struct CaptureRingStats {
+    uint64_t writeCalls;
+    uint64_t droppedFrames;
+    uint64_t shortReadFrames;
+    uint64_t depthAtRead;
+    uint64_t peakDepthAtRead;
+    uint64_t timedReads;
+    uint64_t ageTicks;
+    uint64_t peakAgeTicks;
+} CaptureRingStats;
+
 typedef struct FloatRing {
     pthread_mutex_t mutex;
     float *data;
@@ -977,6 +997,10 @@ typedef struct FloatRing {
     uint32_t readFrame;
     uint32_t writeFrame;
     uint32_t availableFrames;
+#if !OPENA8DJ_INPUT_SPSC_RING
+    uint64_t *captureTimestamps;
+    CaptureRingStats captureStats;
+#endif
 #if OPENA8DJ_INPUT_SPSC_RING
     atomic_uint_fast64_t readCounter;
     atomic_uint_fast64_t writeCounter;
@@ -1407,7 +1431,8 @@ static uint64_t JitterFilter(uint64_t weight, uint64_t previous, uint64_t curren
 }
 #endif
 
-static void RingInit(FloatRing *ring, uint32_t capacityFrames, uint32_t channels)
+static void RingInit(FloatRing *ring, uint32_t capacityFrames, uint32_t channels,
+                     bool trackCapture)
 {
     memset(ring, 0, sizeof(*ring));
     pthread_mutex_init(&ring->mutex, NULL);
@@ -1417,12 +1442,20 @@ static void RingInit(FloatRing *ring, uint32_t capacityFrames, uint32_t channels
 #if OPENA8DJ_INPUT_SPSC_RING
     atomic_init(&ring->readCounter, 0);
     atomic_init(&ring->writeCounter, 0);
+    (void)trackCapture;
+#else
+    if (trackCapture) {
+        ring->captureTimestamps = calloc(capacityFrames, sizeof(*ring->captureTimestamps));
+    }
 #endif
 }
 
 static void RingDestroy(FloatRing *ring)
 {
     pthread_mutex_destroy(&ring->mutex);
+#if !OPENA8DJ_INPUT_SPSC_RING
+    free(ring->captureTimestamps);
+#endif
     free(ring->data);
     memset(ring, 0, sizeof(*ring));
 }
@@ -1443,6 +1476,7 @@ static void RingClear(FloatRing *ring)
     ring->readFrame = 0;
     ring->writeFrame = 0;
     ring->availableFrames = 0;
+    ring->captureStats = (CaptureRingStats){0};
     if (ring->data != NULL) {
         memset(ring->data, 0, (size_t)ring->capacityFrames * ring->channels * sizeof(float));
     }
@@ -1479,12 +1513,14 @@ static void RingTrimToLatest(FloatRing *ring, uint32_t maxFrames)
 static uint32_t RingWriteWithDropped(FloatRing *ring,
                                      const float *frames,
                                      uint32_t frameCount,
-                                     uint32_t *droppedFrames)
+                                     uint32_t *droppedFrames,
+                                     uint64_t captureTimestamp)
 {
     if (ring->data == NULL || frames == NULL || frameCount == 0) {
         return 0;
     }
 #if OPENA8DJ_INPUT_SPSC_RING
+    (void)captureTimestamp;
     uint_fast64_t read = atomic_load_explicit(&ring->readCounter, memory_order_acquire);
     uint_fast64_t write = atomic_load_explicit(&ring->writeCounter, memory_order_relaxed);
     uint_fast64_t available = write >= read ? write - read : 0;
@@ -1516,6 +1552,7 @@ static uint32_t RingWriteWithDropped(FloatRing *ring,
     pthread_mutex_lock(&ring->mutex);
     uint32_t written = 0;
     uint32_t dropped = 0;
+    uint64_t *captureTimestamps = ring->captureTimestamps;
     for (; written < frameCount; written++) {
         if (ring->availableFrames == ring->capacityFrames) {
             ring->readFrame = (ring->readFrame + 1) % ring->capacityFrames;
@@ -1525,8 +1562,15 @@ static uint32_t RingWriteWithDropped(FloatRing *ring,
         memcpy(&ring->data[(size_t)ring->writeFrame * ring->channels],
                &frames[(size_t)written * ring->channels],
                (size_t)ring->channels * sizeof(float));
+        if (captureTimestamps != NULL) {
+            captureTimestamps[ring->writeFrame] = captureTimestamp;
+        }
         ring->writeFrame = (ring->writeFrame + 1) % ring->capacityFrames;
         ring->availableFrames++;
+    }
+    if (captureTimestamps != NULL) {
+        ring->captureStats.writeCalls++;
+        ring->captureStats.droppedFrames += dropped;
     }
     pthread_mutex_unlock(&ring->mutex);
     if (droppedFrames != NULL) {
@@ -1534,11 +1578,6 @@ static uint32_t RingWriteWithDropped(FloatRing *ring,
     }
     return written;
 #endif
-}
-
-static uint32_t RingWrite(FloatRing *ring, const float *frames, uint32_t frameCount)
-{
-    return RingWriteWithDropped(ring, frames, frameCount, NULL);
 }
 
 static uint32_t RingRead(FloatRing *ring, float *frames, uint32_t frameCount, bool zeroFill)
@@ -1574,6 +1613,30 @@ static uint32_t RingRead(FloatRing *ring, float *frames, uint32_t frameCount, bo
                                            : 0);
 #else
     pthread_mutex_lock(&ring->mutex);
+    if (ring->captureTimestamps != NULL) {
+        CaptureRingStats *stats = &ring->captureStats;
+        uint32_t depth = ring->availableFrames;
+        stats->depthAtRead = depth;
+        if (depth > stats->peakDepthAtRead) {
+            stats->peakDepthAtRead = depth;
+        }
+        if (depth < frameCount) {
+            stats->shortReadFrames += frameCount - depth;
+        }
+        stats->ageTicks = 0;
+        if (depth > 0) {
+            uint64_t timestamp = ring->captureTimestamps[ring->readFrame];
+            uint64_t now = mach_absolute_time();
+            if (timestamp != 0 && now >= timestamp) {
+                uint64_t age = now - timestamp;
+                stats->timedReads++;
+                stats->ageTicks = age;
+                if (age > stats->peakAgeTicks) {
+                    stats->peakAgeTicks = age;
+                }
+            }
+        }
+    }
     for (; read < frameCount && ring->availableFrames > 0; read++) {
         memcpy(&frames[(size_t)read * ring->channels],
                &ring->data[(size_t)ring->readFrame * ring->channels],
@@ -2674,8 +2737,8 @@ static uint64_t PlaybackPayloadDigest(const void *bytes, NSUInteger length)
             pthread_mutex_init(&_ipcWriterMutex[i], NULL);
         }
         _ipcNextGeneration = 1;
-        RingInit(&_inputRing, kRingFrames, kChannels);
-        RingInit(&_outputFifo, kRingFrames, kChannels);
+        RingInit(&_inputRing, kRingFrames, kChannels, true);
+        RingInit(&_outputFifo, kRingFrames, kChannels, false);
         OutputTimelineInit(&_outputTimeline, kRingFrames, kChannels);
 #if OPENA8DJ_ENABLE_TRANSFER_POOL
         _captureTransferPool = [NSMutableArray arrayWithCapacity:kCaptureQueueDepth];
@@ -4273,6 +4336,21 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
     AtomicStreamStatsApplySnapshot(&stats, &_atomicStreamStats);
 #endif
 
+#if !OPENA8DJ_INPUT_SPSC_RING
+    pthread_mutex_lock(&_inputRing.mutex);
+    CaptureRingStats capture = _inputRing.captureStats;
+    bool captureTimingAvailable = _inputRing.captureTimestamps != NULL;
+    pthread_mutex_unlock(&_inputRing.mutex);
+    stats.captureRingWriteCalls = capture.writeCalls;
+    stats.captureRingDroppedFrames = capture.droppedFrames;
+    stats.captureRingShortReadFrames = capture.shortReadFrames;
+    stats.captureRingDepthAtRead = capture.depthAtRead;
+    stats.captureRingPeakDepthAtRead = capture.peakDepthAtRead;
+    stats.captureRingTimedReads = capture.timedReads;
+    stats.captureRingAgeTicks = capture.ageTicks;
+    stats.captureRingPeakAgeTicks = capture.peakAgeTicks;
+    stats.captureRingTicksPerSecond = captureTimingAvailable ? MachTicksPerSecond() : 0;
+#endif
     stats.outputFramesWritten = atomic_load(&_outputFramesWrittenAtomic);
     stats.captureSubmitAttempts = atomic_load(&_captureSubmitAttemptsAtomic);
     stats.playbackSubmitAttempts = atomic_load(&_playbackSubmitAttemptsAtomic);
@@ -5372,6 +5450,7 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
                  stream:(uint32_t)stream
                  config:(const OpenA8DJInputTransformConfig *)config
              inputStats:(OpenA8DJInputStatsPayload *)inputStats
+                  frame:(float *)routedInput
 {
     if (stream >= kStreams || config == NULL) {
         return NO;
@@ -5425,7 +5504,6 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
     _inputByteCount[stream] = 0;
     _pendingInputMask |= (uint8_t)(1u << stream);
     if (_pendingInputMask == 0x0f) {
-        float routedInput[kChannels];
         for (uint32_t destination = 0; destination < kStreams; destination++) {
             uint32_t source = (config->sourceMap >> (destination * 4)) & 0x0f;
             if (source >= kStreams) {
@@ -5434,7 +5512,6 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
             routedInput[destination * 2] = _pendingInput[source * 2];
             routedInput[destination * 2 + 1] = _pendingInput[source * 2 + 1];
         }
-        RingWrite(&_inputRing, routedInput, 1);
 #if OPENA8DJ_ENABLE_DIAGNOSTIC_CAPTURE
         [self appendDiagnosticFrames:&_diagnosticInputBuffer counter:&_diagnosticInputFrames frames:routedInput count:1];
 #endif
@@ -5444,11 +5521,16 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
     return NO;
 }
 
-- (uint32_t)decodeCaptureBytes:(const uint8_t *)bytes length:(NSUInteger)length
+- (uint32_t)decodeCaptureBytes:(const uint8_t *)bytes
+                       length:(NSUInteger)length
+                    timestamp:(uint64_t)timestamp
 {
     if (_spec.dataAlignment != 2) {
         return 0;
     }
+#if !OPENA8DJ_ENABLE_INPUT_DECODE
+    (void)timestamp;
+#endif
     uint32_t decodedFrames = 0;
     uint64_t inputCheckErrors = 0;
     uint64_t outputPanicFlags = 0;
@@ -5492,6 +5574,14 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
         .inputMode = _controlState[0],
         .sourceMap = atomic_load(&_inputSourceMap),
     };
+    // Publish at the end of this transaction, never wait for another USB packet.
+#if OPENA8DJ_INPUT_SPSC_RING
+    enum { captureBatchCapacity = 1 };
+#else
+    enum { captureBatchCapacity = kIsoBytesPerFrame / kOutputUSBBytesPerFrame };
+#endif
+    float captureBatch[captureBatchCapacity * kChannels];
+    uint32_t batchFrames = 0;
     for (NSUInteger offset = 0; offset < length; offset++, _inputMode2Index++) {
         uint32_t groupOffset = (uint32_t)(_inputMode2Index % groupSize);
         if (groupOffset < kStreams) {
@@ -5521,9 +5611,18 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
         if ([self appendInputByte:bytes[offset]
                             stream:stream
                             config:&inputConfig
-                        inputStats:&inputStatsDelta]) {
+                        inputStats:&inputStatsDelta
+                             frame:&captureBatch[batchFrames * kChannels]]) {
             decodedFrames++;
+            batchFrames++;
+            if (batchFrames == captureBatchCapacity) {
+                RingWriteWithDropped(&_inputRing, captureBatch, batchFrames, NULL, timestamp);
+                batchFrames = 0;
+            }
         }
+    }
+    if (batchFrames > 0) {
+        RingWriteWithDropped(&_inputRing, captureBatch, batchFrames, NULL, timestamp);
     }
 #endif
     [self mergeInputStats:&inputStatsDelta];
@@ -6141,7 +6240,9 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 #if OPENA8DJ_ENABLE_HOT_PATH_TIMING
             uint64_t hotPathDecodeStartTime = mach_absolute_time();
 #endif
-            uint32_t decodedFrames = [self decodeCaptureBytes:captureBytes + transaction->offset length:count];
+            uint32_t decodedFrames = [self decodeCaptureBytes:captureBytes + transaction->offset
+                                                      length:count
+                                                   timestamp:transaction->timeStamp];
 #if OPENA8DJ_ENABLE_HOT_PATH_TIMING
             uint64_t hotPathDecodeEndTime = mach_absolute_time();
             if (hotPathDecodeEndTime > hotPathDecodeStartTime) {
@@ -7222,7 +7323,7 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
     (void)sampleTime;
     (void)sampleTimeValid;
     uint32_t dropped = 0;
-    RingWriteWithDropped(&_outputFifo, inInterleaved, frames, &dropped);
+    RingWriteWithDropped(&_outputFifo, inInterleaved, frames, &dropped, 0);
     if (dropped > 0) {
         [self addStreamStatAtOffset:offsetof(OpenA8DJStreamStatsPayload, outputRingOverruns)
                                value:dropped];
