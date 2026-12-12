@@ -144,6 +144,22 @@ static void SocketPathOwnership(void) {
     close(oldSocket);
     close(replacementSocket);
     CHECK(unlink(movedPath) == 0);
+
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(listener >= 0);
+    CHECK(bind(listener, (struct sockaddr *)&address, sizeof(address)) == 0);
+    CHECK(listen(listener, 4) == 0);
+    CHECK(!RemoveStaleIPCSocket(&address));
+    CHECK(lstat(currentPath, &replacementIdentity) == 0);
+    close(listener);
+    CHECK(RemoveStaleIPCSocket(&address));
+    CHECK(lstat(currentPath, &replacementIdentity) != 0 && errno == ENOENT);
+
+    int regular = open(currentPath, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(regular >= 0);
+    close(regular);
+    CHECK(!RemoveStaleIPCSocket(&address));
+    CHECK(unlink(currentPath) == 0);
     CHECK(rmdir(directory) == 0);
     puts("ipc_socket_owner: stale listener cannot unlink replacement pathname");
 }

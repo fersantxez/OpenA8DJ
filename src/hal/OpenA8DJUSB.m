@@ -17,6 +17,7 @@
 
 #include <math.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <poll.h>
 #include <stdarg.h>
@@ -2119,6 +2120,27 @@ static bool UnlinkOwnedIPCSocketPath(const char *path, dev_t expectedDevice, ino
         return false;
     }
     return unlink(path) == 0 || errno == ENOENT;
+}
+
+static bool RemoveStaleIPCSocket(const struct sockaddr_un *address)
+{
+    struct stat existing;
+    if (lstat(address->sun_path, &existing) != 0) {
+        return errno == ENOENT;
+    }
+    if (!S_ISSOCK(existing.st_mode) || existing.st_uid != geteuid()) {
+        return false;
+    }
+
+    int probe = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (probe < 0) {
+        return false;
+    }
+    bool refused = fcntl(probe, F_SETFL, O_NONBLOCK) == 0 &&
+        connect(probe, (const struct sockaddr *)address, sizeof(*address)) != 0 &&
+        errno == ECONNREFUSED;
+    close(probe);
+    return refused && UnlinkOwnedIPCSocketPath(address->sun_path, existing.st_dev, existing.st_ino);
 }
 
 static int AudioStreamCount(const CaiaqDeviceSpec *spec)
@@ -5035,9 +5057,14 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
     address.sun_family = AF_UNIX;
     strlcpy(address.sun_path, kIPCSocketPath, sizeof(address.sun_path));
     if (bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
-        USBTrace("IPC bind failed errno=%d %s", errno, strerror(errno));
-        close(fd);
-        return;
+        // The HAL owns the USB interface exclusively. After a host restart,
+        // its previous socket can still be on disk without a listener.
+        if (errno != EADDRINUSE || !RemoveStaleIPCSocket(&address) ||
+            bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
+            USBTrace("IPC bind failed errno=%d %s", errno, strerror(errno));
+            close(fd);
+            return;
+        }
     }
     struct stat socketStatus;
     if (lstat(kIPCSocketPath, &socketStatus) != 0 || !S_ISSOCK(socketStatus.st_mode)) {
