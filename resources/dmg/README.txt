@@ -1,16 +1,15 @@
-OpenA8DJ 0.5.2 Lifecycle Preview
+OpenA8DJ 0.5.3 for macOS
 ================================
 
-This preview contains lifecycle stability changes for limited testing. It is
-not the recommended stable download; OpenA8DJ 0.5.1 remains the stable release.
-The HAL and tools use ad-hoc code signatures. The PKG and DMG are unsigned,
-and no artifact is Apple-notarized.
+This update improves driver stability and response under load in Traktor.
+The HAL and tools are signed ad hoc. The PKG and DMG are unsigned, and Apple
+notarization is pending.
 
 Install
 -------
 
 1. Verify the DMG with the published SHA-256 checksum.
-2. Open the DMG and double-click OpenA8DJ-0.5.2.pkg.
+2. Open the DMG and double-click OpenA8DJ-0.5.3.pkg.
 3. If macOS blocks the installer, use Finder's Control-click > Open flow or
    System Settings > Privacy & Security > Open Anyway after verifying the
    checksum. Do not disable Gatekeeper.
@@ -27,5 +26,5 @@ Check The Installation
 This is an independent compatibility project. It is not affiliated with,
 endorsed by, sponsored by, or certified by Native Instruments.
 
-Preview status, known limits, and test results:
-https://github.com/fersantxez/OpenA8DJ/releases/tag/v0.5.2-lifecycle-preview.1
+Release notes, known limits, and test results:
+https://github.com/fersantxez/OpenA8DJ/releases/tag/v0.5.3

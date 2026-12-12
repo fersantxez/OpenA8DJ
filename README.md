@@ -15,7 +15,7 @@ affiliated with, endorsed by, sponsored by, or certified by Native Instruments.
 
 ## Is This The Right Driver?
 
-OpenA8DJ 0.5.1 is for this setup:
+OpenA8DJ 0.5.3 is for this setup:
 
 | | Requirement |
 | --- | --- |
@@ -46,14 +46,14 @@ profile in Control Center without using Terminal.
 
 Download the current stable release from:
 
-[OpenA8DJ 0.5.1 for macOS](https://github.com/fersantxez/OpenA8DJ/releases/tag/v0.5.1)
+[OpenA8DJ 0.5.3 for macOS](https://github.com/fersantxez/OpenA8DJ/releases/tag/v0.5.3)
 
 The release contains two files:
 
 | File | Purpose |
 | --- | --- |
-| `OpenA8DJ-0.5.1.dmg` | The installer |
-| `OpenA8DJ-0.5.1-checksums.txt` | An optional download-integrity check |
+| `OpenA8DJ-0.5.3.dmg` | The installer |
+| `OpenA8DJ-0.5.3-checksums.txt` | An optional download-integrity check |
 
 You only need the DMG to install OpenA8DJ. Do not use packages copied from
 mirrors, forums, or GitHub Actions.
@@ -78,15 +78,17 @@ page](docs/WINDOWS_DETAILS.md).
 
 ## Install
 
-1. Download `OpenA8DJ-0.5.1.dmg`.
+1. Download `OpenA8DJ-0.5.3.dmg`.
 2. Double-click the DMG to open it.
-3. Double-click `OpenA8DJ-0.5.1.pkg` inside the window.
+3. Double-click `OpenA8DJ-0.5.3.pkg` inside the window.
 4. Follow the macOS Installer steps and enter your Mac password when asked.
 5. Connect or reconnect the Audio 8 DJ.
 6. Close and reopen Traktor or any audio application that was already running.
 
-The public installer is Developer ID signed and Apple-notarized. A normal
-download should open without using **Open Anyway** or disabling macOS security.
+Verify the published SHA-256 checksum before installing. The 0.5.3 installer
+may require approval in **System Settings > Privacy & Security** because Apple
+notarization is pending. The [0.5.1 release](https://github.com/fersantxez/OpenA8DJ/releases/tag/v0.5.1)
+remains available as a notarized fallback.
 
 For checksum verification and the documented installer fallback, see the
 [full installation guide](docs/user/install.md).

@@ -16,35 +16,34 @@ Operating system: macOS 26 or later
 Access: administrator password during installation
 ```
 
-The 0.5.1 public binary does not run on Intel Macs.
+The 0.5.3 public binary does not run on Intel Macs.
 
 ## Download
 
 Download the current stable release from:
 
 ```text
-https://github.com/fersantxez/OpenA8DJ/releases/tag/v0.5.1
+https://github.com/fersantxez/OpenA8DJ/releases/tag/v0.5.3
 ```
 
-For OpenA8DJ 0.5.1, the release assets are:
+For OpenA8DJ 0.5.3, the release assets are:
 
 ```text
-OpenA8DJ-0.5.1.dmg
-OpenA8DJ-0.5.1-checksums.txt
+OpenA8DJ-0.5.3.dmg
+OpenA8DJ-0.5.3-checksums.txt
 ```
 
-The 0.5.1 DMG is self-contained; no second tools download is required. The
-driver DMG and its embedded installer are Developer ID signed and
-Apple-notarized.
+The 0.5.3 DMG includes the driver and tools. The HAL and tools are signed
+ad hoc, and the DMG and its embedded installer are unsigned. Apple
+notarization is pending.
 
 ## Verify The Download
 
-The public release includes a checksum file. Verification is optional for a
-normal install, but recommended if you want to confirm the download:
+Verify the download against the published checksum before installing:
 
 ```sh
-shasum -a 256 OpenA8DJ-0.5.1.dmg
-grep OpenA8DJ-0.5.1.dmg OpenA8DJ-0.5.1-checksums.txt
+shasum -a 256 OpenA8DJ-0.5.3.dmg
+grep OpenA8DJ-0.5.3.dmg OpenA8DJ-0.5.3-checksums.txt
 ```
 
 The SHA-256 value printed by `shasum` must match the value in the checksum
@@ -54,19 +53,18 @@ file. Do not install if it differs.
 
 This is the normal install path:
 
-1. Open `OpenA8DJ-0.5.1.dmg`.
-2. Double-click `OpenA8DJ-0.5.1.pkg`.
+1. Open `OpenA8DJ-0.5.3.dmg`.
+2. Double-click `OpenA8DJ-0.5.3.pkg`.
 3. Follow the macOS Installer prompts.
 4. Restart the audio app if it was already open.
 5. Reconnect the Audio 8 DJ if it does not appear immediately.
 
 ## If macOS Shows A Security Warning
 
-The GitHub release is signed and notarized, so Gatekeeper should allow the
-normal installation. If macOS says it cannot verify the DMG or PKG, stop and
-download both release assets again from the official GitHub release. Verify the
-checksum before trying again. Do not use `Open Anyway` for a file whose checksum
-does not match.
+If macOS blocks the installer after the checksum matches, you can approve
+that installer under **System Settings > Privacy & Security > Open Anyway**.
+The [0.5.1 release](https://github.com/fersantxez/OpenA8DJ/releases/tag/v0.5.1)
+is available if you need the notarized installer.
 
 ## If The Installer Fails
 
@@ -74,7 +72,7 @@ If the package opens but macOS Installer reports an install error, verify the
 checksum first, then install the package from the mounted DMG path:
 
 ```sh
-sudo installer -pkg "/Volumes/OpenA8DJ 0.5.1/OpenA8DJ-0.5.1.pkg" -target /
+sudo installer -pkg "/Volumes/OpenA8DJ 0.5.3/OpenA8DJ-0.5.3.pkg" -target /
 ```
 
 ## Installed Files
