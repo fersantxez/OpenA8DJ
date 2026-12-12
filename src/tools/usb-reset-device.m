@@ -25,11 +25,15 @@ int main(int argc, const char *argv[]) {
                                                                                  deviceProtocol:nil
                                                                                           speed:nil
                                                                                  productIDArray:nil];
+        if (matching == NULL) {
+            fprintf(stderr, "could not create USB matching dictionary\n");
+            return 1;
+        }
+
         io_iterator_t iterator = IO_OBJECT_NULL;
         kern_return_t kr = IOServiceGetMatchingServices(kIOMainPortDefault,
                                                         matching,
                                                         &iterator);
-        CFRelease(matching);
         if (kr != KERN_SUCCESS) {
             fprintf(stderr, "IOServiceGetMatchingServices failed: 0x%x\n", kr);
             return 1;
