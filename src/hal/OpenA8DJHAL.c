@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <mach/kern_return.h>
 #include <mach/mach_time.h>
 
 #include "OpenA8DJUSB.h"
@@ -137,7 +138,7 @@ static const CFStringRef kManufacturer = CFSTR("OpenA8DJ");
 static AudioServerPlugInHostRef gHost = NULL;
 static atomic_uint gRefCount = 1;
 static _Atomic Float64 gSampleRate = 48000.0;
-static UInt32 gBufferFrames = kOpenA8DJPreferredBufferFrames;
+static _Atomic UInt32 gBufferFrames = kOpenA8DJPreferredBufferFrames;
 static _Atomic UInt32 gRunningClients = 0;
 enum { kOpenA8DJMaxClients = 64 };
 typedef struct {
@@ -1227,15 +1228,21 @@ static bool OutputCycleHasExpectedStreams(void)
 
 static Float64 HostTicksPerFrame(Float64 sampleRate)
 {
-    static mach_timebase_info_data_t timebase;
-    if (timebase.denom == 0) {
-        (void)mach_timebase_info(&timebase);
+    static _Atomic Float64 nsToTicks;
+    Float64 factor = atomic_load_explicit(&nsToTicks, memory_order_relaxed);
+    if (factor == 0.0) {
+        mach_timebase_info_data_t timebase;
+        if (mach_timebase_info(&timebase) != KERN_SUCCESS || timebase.numer == 0) {
+            return 0.0;
+        }
+        factor = (Float64)timebase.denom / (Float64)timebase.numer;
+        atomic_store_explicit(&nsToTicks, factor, memory_order_relaxed);
     }
-    if (sampleRate <= 0.0 || timebase.numer == 0) {
+    if (sampleRate <= 0.0) {
         return 0.0;
     }
     Float64 nsPerFrame = 1000000000.0 / sampleRate;
-    return nsPerFrame * (Float64)timebase.denom / (Float64)timebase.numer;
+    return nsPerFrame * factor;
 }
 
 static void StartClock(void)
@@ -1920,9 +1927,11 @@ static OSStatus STDMETHODCALLTYPE OpenA8DJ_GetPropertyData(AudioServerPlugInDriv
             FillRates(rates);
             return CopyScalar(rates, sizeof(rates), inDataSize, outDataSize, outData);
         }
-        case kAudioDevicePropertyBufferFrameSize:
-            Trace("Get buffer frames %u", gBufferFrames);
-            return CopyScalar(&gBufferFrames, sizeof(gBufferFrames), inDataSize, outDataSize, outData);
+        case kAudioDevicePropertyBufferFrameSize: {
+            UInt32 value = atomic_load_explicit(&gBufferFrames, memory_order_relaxed);
+            Trace("Get buffer frames %u", value);
+            return CopyScalar(&value, sizeof(value), inDataSize, outDataSize, outData);
+        }
         case kAudioDevicePropertyBufferSize: {
             UInt32 value = BufferBytesForFrames(gBufferFrames);
             Trace("Get buffer bytes %u", value);
@@ -2191,7 +2200,7 @@ static OSStatus STDMETHODCALLTYPE OpenA8DJ_GetZeroTimeStamp(AudioServerPlugInDri
         if (ageFrames >= 0.0 && ageFrames < sampleRate) {
             anchorSampleTime = usbAnchor.sampleTime;
             anchorHostTime = usbAnchor.hostTime;
-            seed = gZeroTimeStampSeed + usbAnchor.seed;
+            seed += usbAnchor.seed;
         }
     }
 #endif

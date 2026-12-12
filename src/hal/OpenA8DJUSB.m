@@ -135,6 +135,10 @@ typedef void (^OpenA8DJIsoCompletionHandler)(IOReturn status,
 #define OPENA8DJ_CAPTURE_PACED_OUT_LEAD 1
 #endif
 
+#ifndef OPENA8DJ_VALID_CAPTURE_OUT_LAYOUT
+#define OPENA8DJ_VALID_CAPTURE_OUT_LAYOUT 0
+#endif
+
 #ifndef OPENA8DJ_CAPTURE_PACED_PLAYBACK_REFILL
 #define OPENA8DJ_CAPTURE_PACED_PLAYBACK_REFILL 0
 #endif
@@ -381,6 +385,7 @@ enum {
     kPreparedRuntimePlaybackEnabled =
         kPreparedRuntimeEnabled && kPreparedRuntimePlaybackGeometry,
     kIsoBytesPerFrame = 512,
+    kUSBMicroframesPerSecond = 8000,
     kCaptureQueueDepth = OPENA8DJ_CAPTURE_QUEUE_DEPTH,
     kPlaybackQueueTarget = OPENA8DJ_PLAYBACK_QUEUE_TARGET,
     kPlaybackQueueMax = OPENA8DJ_PLAYBACK_QUEUE_TARGET * 2,
@@ -818,6 +823,9 @@ typedef struct OpenA8DJStreamStatsPayload {
     uint64_t captureRingAgeTicks;
     uint64_t captureRingPeakAgeTicks;
     double captureRingTicksPerSecond;
+    uint64_t captureNominalSizeTransactions;
+    uint64_t captureAlternateSizeTransactions;
+    uint64_t captureRejectedSizeTransactions;
 } __attribute__((packed)) OpenA8DJStreamStatsPayload;
 
 typedef struct OpenA8DJOutputFillStats {
@@ -1516,7 +1524,7 @@ static uint32_t RingWriteWithDropped(FloatRing *ring,
                                      uint32_t *droppedFrames,
                                      uint64_t captureTimestamp)
 {
-    if (ring->data == NULL || frames == NULL || frameCount == 0) {
+    if (ring->data == NULL || ring->capacityFrames == 0 || frames == NULL || frameCount == 0) {
         return 0;
     }
 #if OPENA8DJ_INPUT_SPSC_RING
@@ -1550,33 +1558,41 @@ static uint32_t RingWriteWithDropped(FloatRing *ring,
     return written;
 #else
     pthread_mutex_lock(&ring->mutex);
-    uint32_t written = 0;
-    uint32_t dropped = 0;
-    uint64_t *captureTimestamps = ring->captureTimestamps;
-    for (; written < frameCount; written++) {
-        if (ring->availableFrames == ring->capacityFrames) {
-            ring->readFrame = (ring->readFrame + 1) % ring->capacityFrames;
-            ring->availableFrames--;
-            dropped++;
-        }
-        memcpy(&ring->data[(size_t)ring->writeFrame * ring->channels],
-               &frames[(size_t)written * ring->channels],
-               (size_t)ring->channels * sizeof(float));
-        if (captureTimestamps != NULL) {
-            captureTimestamps[ring->writeFrame] = captureTimestamp;
-        }
-        ring->writeFrame = (ring->writeFrame + 1) % ring->capacityFrames;
-        ring->availableFrames++;
+    uint32_t capacity = ring->capacityFrames;
+    uint64_t total = (uint64_t)ring->availableFrames + frameCount;
+    uint32_t dropped = total > capacity ? (uint32_t)(total - capacity) : 0;
+    uint32_t kept = frameCount > capacity ? capacity : frameCount;
+    uint32_t skipped = frameCount - kept;
+    uint32_t start = (uint32_t)(((uint64_t)ring->writeFrame + skipped) % capacity);
+    uint32_t first = kept < capacity - start ? kept : capacity - start;
+    uint32_t second = kept - first;
+    size_t frameBytes = (size_t)ring->channels * sizeof(float);
+    memcpy(ring->data + (size_t)start * ring->channels,
+           frames + (size_t)skipped * ring->channels, first * frameBytes);
+    if (second != 0) {
+        memcpy(ring->data, frames + ((size_t)skipped + first) * ring->channels,
+               second * frameBytes);
     }
-    if (captureTimestamps != NULL) {
+    if (ring->captureTimestamps != NULL) {
+        for (uint32_t frame = 0; frame < first; frame++) {
+            ring->captureTimestamps[start + frame] = captureTimestamp;
+        }
+        for (uint32_t frame = 0; frame < second; frame++) {
+            ring->captureTimestamps[frame] = captureTimestamp;
+        }
         ring->captureStats.writeCalls++;
         ring->captureStats.droppedFrames += dropped;
     }
+    ring->writeFrame = (uint32_t)(((uint64_t)start + kept) % capacity);
+    if (dropped != 0) {
+        ring->readFrame = (uint32_t)(((uint64_t)ring->readFrame + dropped) % capacity);
+    }
+    ring->availableFrames = total > capacity ? capacity : (uint32_t)total;
     pthread_mutex_unlock(&ring->mutex);
     if (droppedFrames != NULL) {
         *droppedFrames = dropped;
     }
-    return written;
+    return frameCount;
 #endif
 }
 
@@ -1637,12 +1653,19 @@ static uint32_t RingRead(FloatRing *ring, float *frames, uint32_t frameCount, bo
             }
         }
     }
-    for (; read < frameCount && ring->availableFrames > 0; read++) {
-        memcpy(&frames[(size_t)read * ring->channels],
-               &ring->data[(size_t)ring->readFrame * ring->channels],
-               (size_t)ring->channels * sizeof(float));
-        ring->readFrame = (ring->readFrame + 1) % ring->capacityFrames;
-        ring->availableFrames--;
+    read = frameCount < ring->availableFrames ? frameCount : ring->availableFrames;
+    if (read != 0) {
+        uint32_t start = ring->readFrame;
+        uint32_t tail = ring->capacityFrames - start;
+        uint32_t first = read < tail ? read : tail;
+        size_t frameBytes = (size_t)ring->channels * sizeof(float);
+        memcpy(frames, ring->data + (size_t)start * ring->channels, first * frameBytes);
+        if (first < read) {
+            memcpy(frames + (size_t)first * ring->channels, ring->data,
+                   (read - first) * frameBytes);
+        }
+        ring->readFrame = first == tail ? read - first : start + first;
+        ring->availableFrames -= read;
     }
     pthread_mutex_unlock(&ring->mutex);
 #endif
@@ -1688,9 +1711,7 @@ static void OutputTimelineDestroy(OutputTimelineRing *ring)
 
 static void OutputTimelineInvalidateLocked(OutputTimelineRing *ring)
 {
-    if (ring->data != NULL) {
-        memset(ring->data, 0, (size_t)ring->capacityFrames * ring->channels * sizeof(float));
-    }
+    // Reads only copy PCM from slots whose frame number matches.
     if (ring->frameNumbers != NULL) {
         for (uint32_t i = 0; i < ring->capacityFrames; i++) {
             ring->frameNumbers[i] = INT64_MIN;
@@ -1704,8 +1725,8 @@ static void OutputTimelineClear(OutputTimelineRing *ring)
     ring->readFrame = 0;
     ring->firstWrittenFrame = 0;
     ring->maxWrittenFrame = 0;
+    // No slot is readable until the next write invalidates the frame numbers.
     ring->hasWritten = false;
-    OutputTimelineInvalidateLocked(ring);
     pthread_mutex_unlock(&ring->mutex);
 }
 
@@ -2110,18 +2131,43 @@ static int AudioStreamCount(const CaiaqDeviceSpec *spec)
     return streams > 0 ? streams : 1;
 }
 
+static uint32_t PacketBytesPerAudioFrame(const CaiaqDeviceSpec *spec)
+{
+    uint32_t bytesPerSample = kBytesPerSample + (spec->dataAlignment >= 2);
+    return bytesPerSample * kChannelsPerStream * (uint32_t)AudioStreamCount(spec);
+}
+
+static bool HasFractionalCaptureCadence(const CaiaqDeviceSpec *spec, uint32_t rate)
+{
+#if OPENA8DJ_PLAYBACK_CAPTURE_PACED && !OPENA8DJ_CAPTURE_PACED_PLAYBACK_REFILL && !OPENA8DJ_OUTPUT_ONLY_NO_CAPTURE_ISOC && !OPENA8DJ_HAL_PREPARED_USB_SUBMIT_RUNTIME
+    return spec->dataAlignment == 2 && kClockDriftTolerance == 0 &&
+           rate % kUSBMicroframesPerSecond != 0;
+#else
+    (void)spec;
+    (void)rate;
+    return false;
+#endif
+}
+
 static uint16_t CalculateBytesPerPacket(const CaiaqDeviceSpec *spec, double sampleRate)
 {
-    int bytesPerSample = kBytesPerSample;
-    if (spec->dataAlignment >= 2) {
-        bytesPerSample++;
+    uint32_t rate = (uint32_t)sampleRate;
+    uint32_t frames = rate / kUSBMicroframesPerSecond + kClockDriftTolerance;
+    if (HasFractionalCaptureCadence(spec, rate)) {
+        // The firmware needs space for the longer microframes in the cadence.
+        frames++;
     }
-    int bpp = (((int)sampleRate / 8000) + kClockDriftTolerance) *
-        bytesPerSample * kChannelsPerStream * AudioStreamCount(spec);
-    if (bpp > (int)kIsoBytesPerFrame) {
-        bpp = (int)kIsoBytesPerFrame;
+    uint32_t bytes = frames * PacketBytesPerAudioFrame(spec);
+    return (uint16_t)(bytes > kIsoBytesPerFrame ? kIsoBytesPerFrame : bytes);
+}
+
+static uint32_t AlternateCapturePacketBytes(const CaiaqDeviceSpec *spec, double sampleRate)
+{
+    uint32_t rate = (uint32_t)sampleRate;
+    if (!HasFractionalCaptureCadence(spec, rate)) {
+        return 0;
     }
-    return (uint16_t)bpp;
+    return (rate / kUSBMicroframesPerSecond) * PacketBytesPerAudioFrame(spec);
 }
 
 static int32_t S24BEToS32(const uint8_t *bytes)
@@ -2270,6 +2316,7 @@ static atomic_bool gInputDecodeEnabledPreference = ATOMIC_VAR_INIT(true);
 - (void)updateUSBFrameClockWithFrame:(uint64_t)frameNumber hostTime:(uint64_t)hostTime;
 - (void)queueCaptureTransfer;
 - (void)queueInitialCaptureTransfers;
+- (void)scheduleCaptureRetry;
 - (BOOL)captureISOEnabled;
 - (BOOL)submitCaptureTransfer:(OpenA8DJIsoTransfer *)transfer
                   transactions:(IOUSBHostIsochronousTransaction *)transactions
@@ -2521,10 +2568,12 @@ static uint64_t PlaybackPayloadDigest(const void *bytes, NSUInteger length)
     atomic_bool _inputDecodeActive;
     uint8_t _outputFrameBytes[kStreams][kChannelsPerStream * kBytesPerSample];
     uint8_t _outputByteInFrame;
+    atomic_uchar _publishedOutputByteInFrame;
     bool _outputFrameLoaded;
     bool _outputPlaybackPrimed;
     bool _outputHasStartedPlayback;
     atomic_bool _idlePlaybackGateActive;
+    atomic_bool _idlePlaybackResetPending;
     uint64_t _idlePlaybackSilentFrames;
     uint64_t _outputFramesServed;
     float _outputLastFrame[kChannels];
@@ -2540,7 +2589,7 @@ static uint64_t PlaybackPayloadDigest(const void *bytes, NSUInteger length)
     OpenA8DJOutputFillStats _pendingOutputFillStats;
     uint32_t _pendingOutputFillTransferCount;
     bool _playbackScheduleValid;
-    uint64_t _nextPlaybackFrameNumber;
+    atomic_uint_fast64_t _nextPlaybackFrameNumber;
     uint32_t _pendingPlaybackRequests[kPlaybackIsoFramesPerTransfer];
     NSUInteger _pendingPlaybackRequestCount;
     atomic_bool _playbackUseExplicitScheduling;
@@ -2552,6 +2601,9 @@ static uint64_t PlaybackPayloadDigest(const void *bytes, NSUInteger length)
     atomic_uint_fast64_t _playbackTransfersSubmittedAtomic;
     atomic_uint_fast64_t _playbackTransfersCompletedAtomic;
     atomic_uint_fast64_t _captureTransfersCompletedAtomic;
+    atomic_uint_fast64_t _captureNominalSizeTransactions;
+    atomic_uint_fast64_t _captureAlternateSizeTransactions;
+    atomic_uint_fast64_t _captureRejectedSizeTransactions;
 #if OPENA8DJ_HAL_PREPARED_USB_SUBMIT_RUNTIME
     OpenA8DJPreparedRuntimeBridgeRef _preparedRuntimeBridge;
     atomic_uint_fast64_t _preparedPlaybackSequenceAtomic;
@@ -2624,6 +2676,8 @@ static uint64_t PlaybackPayloadDigest(const void *bytes, NSUInteger length)
     atomic_bool _retirementUnsafe;
     atomic_uint_fast64_t _streamGeneration;
     atomic_uint _captureTransfersInFlight;
+    BOOL _captureRetryScheduled;
+    uint32_t _captureRetryDelayMs;
     pthread_mutex_t _bulkOutMutex;
     pthread_mutex_t _ep1Mutex;
     pthread_cond_t _ep1Cond;
@@ -2633,6 +2687,7 @@ static uint64_t PlaybackPayloadDigest(const void *bytes, NSUInteger length)
     bool _ep1ChannelInvalid;
     NSData *_pendingReply;
     uint8_t _controlState[256];
+    atomic_uchar _inputMode;
     uint8_t _lastAudioParamsResetRateCode;
     uint8_t _lastAudioParamsResetDepth;
     uint8_t _lastAudioParamsResetOk;
@@ -2670,6 +2725,7 @@ static uint64_t PlaybackPayloadDigest(const void *bytes, NSUInteger length)
         atomic_init(&_streamGeneration, 0);
         atomic_init(&_captureTransfersInFlight, 0);
         atomic_init(&_ipcActiveHandlers, 0);
+        atomic_init(&_inputMode, 0);
         atomic_init(&_inputSwapMask, 0);
         atomic_init(&_inputInvertLeftMask, 0);
         atomic_init(&_inputInvertRightMask, 0);
@@ -2677,6 +2733,9 @@ static uint64_t PlaybackPayloadDigest(const void *bytes, NSUInteger length)
         atomic_init(&_inputDecodeEnabled, atomic_load(&gInputDecodeEnabledPreference));
         atomic_init(&_inputDecodeActive, false);
         atomic_init(&_idlePlaybackGateActive, true);
+        atomic_init(&_idlePlaybackResetPending, false);
+        atomic_init(&_publishedOutputByteInFrame, OPENA8DJ_OUTPUT_START_BYTE);
+        atomic_init(&_nextPlaybackFrameNumber, 0);
         _idlePlaybackSilentFrames = 0;
         atomic_init(&_playbackUseExplicitScheduling, true);
         atomic_init(&_playbackScheduleFailureStreak, 0);
@@ -2687,6 +2746,9 @@ static uint64_t PlaybackPayloadDigest(const void *bytes, NSUInteger length)
         atomic_init(&_playbackTransfersSubmittedAtomic, 0);
         atomic_init(&_playbackTransfersCompletedAtomic, 0);
         atomic_init(&_captureTransfersCompletedAtomic, 0);
+        atomic_init(&_captureNominalSizeTransactions, 0);
+        atomic_init(&_captureAlternateSizeTransactions, 0);
+        atomic_init(&_captureRejectedSizeTransactions, 0);
 #if OPENA8DJ_HAL_PREPARED_USB_SUBMIT_RUNTIME
         _preparedRuntimeBridge = NULL;
         atomic_init(&_preparedPlaybackSequenceAtomic, 0);
@@ -3440,6 +3502,7 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
     }
     pthread_mutex_lock(&_ep1Mutex);
     _controlState[0] = payload->inputMode <= 2 ? payload->inputMode : 0;
+    atomic_store_explicit(&_inputMode, _controlState[0], memory_order_relaxed);
     if (payload->gndLiftTCVinyl) _controlState[3] |= (1u << 0); else _controlState[3] &= ~(1u << 0);
     if (payload->gndLiftTCCDLine) _controlState[3] |= (1u << 1); else _controlState[3] &= ~(1u << 1);
     if (payload->gndLiftPhono) _controlState[3] |= (1u << 2); else _controlState[3] &= ~(1u << 2);
@@ -3479,6 +3542,7 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
     pthread_mutex_lock(&_ep1Mutex);
     memset(_controlState, 0, sizeof(_controlState));
     memcpy(_controlState, ((const uint8_t *)reply.bytes) + 1, copyLength);
+    atomic_store_explicit(&_inputMode, _controlState[0], memory_order_relaxed);
     bool needsDefaultFixup = _controlState[1] != 2 || _controlState[2] != 3 || _controlState[4] != 2;
     if (needsDefaultFixup) {
         _controlState[1] = 2;
@@ -3501,6 +3565,7 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 {
     pthread_mutex_lock(&_ep1Mutex);
     _controlState[0] = 0;
+    atomic_store_explicit(&_inputMode, _controlState[0], memory_order_relaxed);
     _controlState[3] &= ~(uint8_t)0x07;
     _controlState[5] |= (1u << 0);
     pthread_mutex_unlock(&_ep1Mutex);
@@ -3516,6 +3581,7 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 {
     pthread_mutex_lock(&_ep1Mutex);
     _controlState[0] = 1;
+    atomic_store_explicit(&_inputMode, _controlState[0], memory_order_relaxed);
     _controlState[3] &= ~(uint8_t)0x07;
     _controlState[5] &= ~(uint8_t)(1u << 0);
     pthread_mutex_unlock(&_ep1Mutex);
@@ -4323,6 +4389,9 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
     atomic_store(&_playbackTransfersSubmittedAtomic, 0);
     atomic_store(&_playbackTransfersCompletedAtomic, 0);
     atomic_store(&_captureTransfersCompletedAtomic, 0);
+    atomic_store(&_captureNominalSizeTransactions, 0);
+    atomic_store(&_captureAlternateSizeTransactions, 0);
+    atomic_store(&_captureRejectedSizeTransactions, 0);
 #if OPENA8DJ_HAL_PREPARED_USB_SUBMIT_RUNTIME
     atomic_store(&_preparedPlaybackSequenceAtomic, 0);
 #endif
@@ -4367,6 +4436,9 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
     stats.captureTransfersSubmitted = atomic_load(&_captureTransfersSubmittedAtomic);
     stats.playbackTransfersSubmitted = atomic_load(&_playbackTransfersSubmittedAtomic);
     stats.playbackTransfersCompletedRaw = atomic_load(&_playbackTransfersCompletedAtomic);
+    stats.captureNominalSizeTransactions = atomic_load_explicit(&_captureNominalSizeTransactions, memory_order_relaxed);
+    stats.captureAlternateSizeTransactions = atomic_load_explicit(&_captureAlternateSizeTransactions, memory_order_relaxed);
+    stats.captureRejectedSizeTransactions = atomic_load_explicit(&_captureRejectedSizeTransactions, memory_order_relaxed);
     stats.captureTransfersCompletedRaw = atomic_load(&_captureTransfersCompletedAtomic);
 #if OPENA8DJ_HAL_PREPARED_USB_SUBMIT_RUNTIME
     if (_preparedRuntimeBridge != NULL) {
@@ -4404,7 +4476,7 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
     stats.outputRingFrames = OutputTimelineAvailable(&_outputTimeline);
 #endif
     stats.outputTargetLatencyFrames = kOutputTargetLatencyFrames;
-    stats.outputByteInFrame = _outputByteInFrame;
+    stats.outputByteInFrame = atomic_load_explicit(&_publishedOutputByteInFrame, memory_order_relaxed);
     stats.playbackLeadFrames = kPlaybackScheduleLeadFrames;
     stats.logicalIsoFramesPerTransfer = kIsoFramesPerTransfer;
     stats.captureIsoFramesPerTransfer = kCaptureIsoFramesPerTransfer;
@@ -4435,7 +4507,7 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
     stats.clockAnchorResets = _clockAnchorResets;
     pthread_mutex_unlock(&_clockAnchorMutex);
 
-    stats.playbackNextFrameNumber = _nextPlaybackFrameNumber;
+    stats.playbackNextFrameNumber = atomic_load_explicit(&_nextPlaybackFrameNumber, memory_order_relaxed);
 
     OpenA8DJTransferLedgerSnapshot ledgerSnapshot = [self transferLedgerSnapshot];
     stats.transferLedgerCapacity = kTransferLedgerCapacity;
@@ -5044,7 +5116,7 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 
 - (BOOL)ensureOpen
 {
-    if (atomic_load(&_retirementUnsafe)) {
+    if (atomic_load(&_retirementUnsafe) && ![self close]) {
         USBTrace("USB reopen refused because an earlier session did not drain");
         return NO;
     }
@@ -5106,10 +5178,13 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
      * sent as audio payload.
      */
     _outputByteInFrame = OPENA8DJ_OUTPUT_START_BYTE;
+    atomic_store_explicit(&_publishedOutputByteInFrame, _outputByteInFrame, memory_order_relaxed);
     _outputFrameLoaded = false;
     _outputPlaybackPrimed = false;
     _outputHasStartedPlayback = false;
     _idlePlaybackSilentFrames = 0;
+    atomic_store(&_idlePlaybackResetPending, false);
+    atomic_store(&_idlePlaybackGateActive, true);
     _outputFramesServed = 0;
     memset(_outputLastFrame, 0, sizeof(_outputLastFrame));
     _outputLastFrameValid = false;
@@ -5133,6 +5208,8 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
     atomic_store(&_playbackTransfersSubmittedAtomic, 0);
     atomic_store(&_playbackTransfersCompletedAtomic, 0);
     atomic_store(&_captureTransfersCompletedAtomic, 0);
+    _captureRetryScheduled = NO;
+    _captureRetryDelayMs = 0;
     _lastCaptureCompletionHostTime = 0;
     _lastPlaybackCompletionHostTime = 0;
     _lastCaptureTransactionUSBTime = 0;
@@ -5194,7 +5271,8 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 
 - (BOOL)configureIdleSampleRate:(double)sampleRate
 {
-    if (atomic_load(&_streaming) || atomic_load(&_retirementUnsafe)) {
+    if (atomic_load(&_streaming) ||
+        (atomic_load(&_retirementUnsafe) && ![self close])) {
         return NO;
     }
     if (fabs(_sampleRate - sampleRate) <= 0.5) {
@@ -5243,15 +5321,9 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 
 - (BOOL)stop
 {
-    if (!atomic_exchange(&_streaming, false)) {
-        if (atomic_load(&_retirementUnsafe)) {
-            return NO;
-        }
-        BOOL drained = [self waitForTransfersToDrain];
-        if (!drained) {
-            atomic_store(&_retirementUnsafe, true);
-        }
-        return drained;
+    BOOL wasStreaming = atomic_exchange(&_streaming, false);
+    if (!wasStreaming && !atomic_load(&_retirementUnsafe)) {
+        return YES;
     }
     atomic_fetch_add(&_streamGeneration, 1);
     [self stopStreamKeepalive];
@@ -5265,8 +5337,10 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
         [_capturePipe abortWithOption:IOUSBHostAbortOptionAsynchronous error:nil];
     BOOL playbackAborted = _playbackPipe == nil ||
         [_playbackPipe abortWithOption:IOUSBHostAbortOptionAsynchronous error:nil];
-    if (!captureAborted || !playbackAborted ||
-        ![self waitForTransfersToDrain] ||
+    if (!captureAborted || !playbackAborted) {
+        USBTrace("USB abort reported a failure; checking outstanding completions");
+    }
+    if (![self waitForTransfersToDrain] ||
         ![self waitForQueueRetirement:_queue name:"usb-completion"]) {
         atomic_store(&_retirementUnsafe, true);
         USBTrace("USB stop could not confirm retirement; retaining session resources");
@@ -5289,6 +5363,9 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 {
     if (![self stop]) {
         return NO;
+    }
+    if (_device == nil && _interface == nil && !atomic_load(&_retirementUnsafe)) {
+        return YES;
     }
     pthread_mutex_lock(&_ipcClientsMutex);
     atomic_store(&_running, false);
@@ -5313,13 +5390,18 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
         USBTrace("USB close retained IPC resources because client handlers did not retire");
         return NO;
     }
-    // After the EP1 loop exits, no new bulk reads can enter this group.
+    // An EP1 read may have entered between the stop flag and the first abort.
+    // The producer is now retired, so cancel any request that slipped through.
+    if (dispatch_group_wait(_ep1Reads, DISPATCH_TIME_NOW) != 0) {
+        [_bulkInPipe abortWithOption:IOUSBHostAbortOptionAsynchronous error:nil];
+    }
     if (dispatch_group_wait(_ep1Reads, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) != 0) {
         atomic_store(&_retirementUnsafe, true);
         USBTrace("USB close retained resources because an EP1 read did not complete");
         return NO;
     }
     [self closeUSB];
+    atomic_store(&_retirementUnsafe, false);
     USBTrace("USB engine closed");
     return YES;
 }
@@ -5478,12 +5560,12 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
                 USBTrace("EP1 completion deadline exceeded; retiring USB command channel");
                 break;
             }
-            if (readStatus == kIOReturnSuccess && readBytes > 0) {
+            if (readStatus == kIOReturnSuccess && readBytes > 0 && readBytes <= inData.length) {
                 [self handleEP1Bytes:inData.bytes length:readBytes];
-            } else if (readStatus != kIOReturnTimeout &&
-                       readStatus != kIOReturnAborted &&
-                       atomic_load(&_running)) {
+            } else if (readStatus != kIOReturnTimeout && atomic_load(&_running)) {
                 USBTrace("EP1 read status=0x%08x bytes=%lu", readStatus, (unsigned long)readBytes);
+                // Some device errors complete immediately instead of timing out.
+                usleep(100000);
             }
         }
     }
@@ -5614,7 +5696,7 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
         .swapMask = (uint8_t)(atomic_load(&_inputSwapMask) & kInputTransformPairMask),
         .invertLeftMask = (uint8_t)(atomic_load(&_inputInvertLeftMask) & kInputTransformPairMask),
         .invertRightMask = (uint8_t)(atomic_load(&_inputInvertRightMask) & kInputTransformPairMask),
-        .inputMode = _controlState[0],
+        .inputMode = atomic_load_explicit(&_inputMode, memory_order_relaxed),
         .sourceMap = atomic_load(&_inputSourceMap),
     };
     // Publish at the end of this transaction, never wait for another USB packet.
@@ -5960,18 +6042,45 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 
 - (void)queueInitialCaptureTransfers
 {
-    for (uint32_t transfer = 0; transfer < kCaptureQueueDepth && atomic_load(&_streaming); transfer++) {
+    for (uint32_t transfer = 0; transfer < kCaptureQueueDepth; transfer++) {
+        if (!atomic_load(&_streaming) || ![self captureISOEnabled] ||
+            _captureRetryScheduled || atomic_load(&_captureTransfersInFlight) >= kCaptureQueueDepth) {
+            break;
+        }
         [self queueCaptureTransfer];
     }
 }
 
-- (void)queueCaptureTransfer
+// A failed submit leaves a vacancy. Refill the queue once per delay, regardless
+// of how many vacancies or completions are outstanding.
+- (void)scheduleCaptureRetry
 {
-    if (!atomic_load(&_streaming) || _capturePipe == nil || ![self captureISOEnabled]) {
+    if (_captureRetryScheduled || !atomic_load(&_streaming)) {
         return;
     }
-
+    _captureRetryScheduled = YES;
+    enum { initialDelayMs = 4, maximumDelayMs = 64 };
+    uint32_t delayMs = _captureRetryDelayMs;
+    _captureRetryDelayMs = delayMs == 0 ? initialDelayMs :
+        delayMs < maximumDelayMs ? delayMs * 2 : maximumDelayMs;
     uint_fast64_t generation = atomic_load(&_streamGeneration);
+    __weak OpenA8DJUSBEngine *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, _captureRetryDelayMs * NSEC_PER_MSEC), _queue, ^{
+        OpenA8DJUSBEngine *engine = weakSelf;
+        if (engine != nil && atomic_load(&engine->_streaming) &&
+            atomic_load(&engine->_streamGeneration) == generation) {
+            engine->_captureRetryScheduled = NO;
+            [engine queueInitialCaptureTransfers];
+        }
+    });
+}
+
+- (void)queueCaptureTransfer
+{
+    if (!atomic_load(&_streaming) || _capturePipe == nil || ![self captureISOEnabled] ||
+        _captureRetryScheduled || atomic_load(&_captureTransfersInFlight) >= kCaptureQueueDepth) {
+        return;
+    }
     uint32_t requests[kCaptureIsoFramesPerTransfer];
     for (uint32_t frame = 0; frame < kCaptureIsoFramesPerTransfer; frame++) {
         requests[frame] = kIsoBytesPerFrame;
@@ -5986,6 +6095,7 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
     if (transfer == nil) {
         [self addStreamStatAtOffset:offsetof(OpenA8DJStreamStatsPayload, captureQueueFailures)
                                value:1];
+        [self scheduleCaptureRetry];
         return;
     }
     IOUSBHostIsochronousTransaction *transactions = transfer.transactions.mutableBytes;
@@ -6059,17 +6169,7 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
         _debugCaptureQueueFailures++;
 #endif
         USBTrace("isoc IN queue failed: %s", NSErrorText(error));
-        if (atomic_load(&_streaming)) {
-#if OPENA8DJ_RAW_ISOC_COMPLETION_HANDLERS
-            __weak OpenA8DJUSBEngine *weakSelf = self;
-#endif
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1000000), _queue, ^{
-                OpenA8DJUSBEngine *engine = weakSelf;
-                if (engine != nil && atomic_load(&engine->_streamGeneration) == generation) {
-                    [engine queueCaptureTransfer];
-                }
-            });
-        }
+        [self scheduleCaptureRetry];
         return;
     }
     atomic_fetch_add_explicit(&_captureTransfersSubmittedAtomic, 1, memory_order_relaxed);
@@ -6178,13 +6278,16 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
     }
     _lastCaptureCompletionHostTime = captureCompletionTime;
 
-    uint32_t expectedBytes = CalculateBytesPerPacket(&_spec, _sampleRate);
+    double sampleRate = _sampleRate;
+    uint32_t expectedBytes = CalculateBytesPerPacket(&_spec, sampleRate);
+    uint32_t alternateBytes = AlternateCapturePacketBytes(&_spec, sampleRate);
     uint64_t captureTransactions = 0;
     uint64_t captureByteCount = 0;
     uint64_t failedTransactions = 0;
     uint64_t statusFailures = 0;
     uint64_t zeroCompleteTransactions = 0;
     uint64_t expectedTransactions = 0;
+    uint64_t alternateTransactions = 0;
     uint64_t otherByteCountTransactions = 0;
     uint64_t filteredTransactions = 0;
     uint64_t shortTransfers = 0;
@@ -6199,7 +6302,7 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
     uint32_t traceFilteredTransactions = 0;
 #endif
 
-    if (status == kIOReturnSuccess && transactions != NULL) {
+    if (status == kIOReturnSuccess && transactions != NULL && atomic_load(&_streaming)) {
         const uint8_t *captureBytes = transfer.data.bytes;
         NSUInteger captureLength = transfer.data.length;
 #if OPENA8DJ_ENABLE_CADENCE_DIAGNOSTIC
@@ -6246,7 +6349,9 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
             }
 
             uint32_t count = transaction->completeCount;
-            if ((NSUInteger)transaction->offset + count > captureLength) {
+            NSUInteger offset = transaction->offset;
+            if (count > transaction->requestCount ||
+                offset > captureLength || count > captureLength - offset) {
                 failedTransactions++;
 #if OPENA8DJ_ENABLE_TRACE
                 traceFailedTransactions++;
@@ -6259,12 +6364,12 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
             if (count > maxCompleteCount) maxCompleteCount = count;
 #endif
 #if OPENA8DJ_PLAYBACK_CAPTURE_PACED && !OPENA8DJ_CAPTURE_PACED_PLAYBACK_REFILL && !OPENA8DJ_VALID_CAPTURE_OUT_LAYOUT
-            if (playbackRequestCount < kCaptureIsoFramesPerTransfer) {
+            if (alternateBytes == 0 && playbackRequestCount < kCaptureIsoFramesPerTransfer) {
                 playbackRequests[playbackRequestCount++] = count;
             }
 #endif
-            /* Drop stale isochronous frames left over from the previous sample rate. */
-            if (count != expectedBytes) {
+            /* In fractional mode accept both whole-frame packet sizes. */
+            if (count != expectedBytes && count != alternateBytes) {
                 otherByteCountTransactions++;
                 filteredTransactions++;
                 if (count < expectedBytes) {
@@ -6275,11 +6380,15 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 #endif
                 continue;
             }
-#if OPENA8DJ_PLAYBACK_CAPTURE_PACED && !OPENA8DJ_CAPTURE_PACED_PLAYBACK_REFILL && OPENA8DJ_VALID_CAPTURE_OUT_LAYOUT
-            if (playbackRequestCount < kCaptureIsoFramesPerTransfer) {
+#if OPENA8DJ_PLAYBACK_CAPTURE_PACED && !OPENA8DJ_CAPTURE_PACED_PLAYBACK_REFILL
+            if ((OPENA8DJ_VALID_CAPTURE_OUT_LAYOUT || alternateBytes != 0) &&
+                playbackRequestCount < kCaptureIsoFramesPerTransfer) {
                 playbackRequests[playbackRequestCount++] = count;
             }
 #endif
+            if (count == alternateBytes) {
+                alternateTransactions++;
+            }
             expectedTransactions++;
 #if OPENA8DJ_ENABLE_DIAGNOSTIC_CAPTURE
             [self appendDiagnosticPackedInputBytes:captureBytes + transaction->offset length:count];
@@ -6305,7 +6414,7 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
             atomic_fetch_add(&_cadenceDiagnostics.captureLayoutSignatureSum, captureLayoutSignature);
         }
 #endif
-    } else if (status != kIOReturnAborted && atomic_load(&_streaming)) {
+    } else if (atomic_load(&_streaming) && status != kIOReturnAborted) {
         failedTransactions++;
         USBTrace("isoc IN complete status=0x%08x", status);
     }
@@ -6358,6 +6467,14 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 
     uint64_t captureToPlaybackQueueDelta = 0;
     atomic_fetch_add_explicit(&_captureTransfersCompletedAtomic, 1, memory_order_relaxed);
+    if (alternateBytes != 0) {
+        atomic_fetch_add_explicit(&_captureNominalSizeTransactions,
+                                  expectedTransactions - alternateTransactions, memory_order_relaxed);
+        atomic_fetch_add_explicit(&_captureAlternateSizeTransactions,
+                                  alternateTransactions, memory_order_relaxed);
+        atomic_fetch_add_explicit(&_captureRejectedSizeTransactions,
+                                  filteredTransactions, memory_order_relaxed);
+    }
 #if OPENA8DJ_PLAYBACK_CAPTURE_PACED && !OPENA8DJ_CAPTURE_PACED_PLAYBACK_REFILL
     if (playbackRequestCount > 0 && atomic_load(&_streaming)) {
         uint64_t playbackQueueTime = mach_absolute_time();
@@ -6469,7 +6586,8 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 #if OPENA8DJ_PLAYBACK_CAPTURE_PACED && !OPENA8DJ_CAPTURE_PACED_PLAYBACK_REFILL
 #if OPENA8DJ_QUEUE_PLAYBACK_BEFORE_CAPTURE_REQUEUE
     if (playbackRequestCount > 0 && atomic_load(&_streaming)) {
-        if (kCapturePacedOutputLead <= 1) {
+        // Duplicating a fractional layout to build lead changes the sample cadence.
+        if (alternateBytes != 0 || kCapturePacedOutputLead <= 1) {
             (void)[self queueCapturePacedPlaybackWithRequests:playbackRequests count:playbackRequestCount];
         } else {
             uint32_t desiredLead = kCapturePacedOutputLead;
@@ -6492,6 +6610,11 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
     atomic_fetch_sub_explicit(&_captureTransfersInFlight, 1, memory_order_acq_rel);
     [self releasePooledTransfer:transfer];
     if (atomic_load(&_streaming) && [self captureISOEnabled]) {
+        if (expectedTransactions > 0) {
+            _captureRetryDelayMs = 0;
+        } else if (status != kIOReturnSuccess) {
+            [self scheduleCaptureRetry];
+        }
 #if OPENA8DJ_ENABLE_HOT_PATH_TIMING
         uint64_t hotPathRequeueStartTime = mach_absolute_time();
 #endif
@@ -6510,7 +6633,8 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 #endif
 #if OPENA8DJ_PLAYBACK_CAPTURE_PACED && !OPENA8DJ_CAPTURE_PACED_PLAYBACK_REFILL && !OPENA8DJ_QUEUE_PLAYBACK_BEFORE_CAPTURE_REQUEUE
     if (playbackRequestCount > 0 && atomic_load(&_streaming)) {
-        if (kCapturePacedOutputLead <= 1) {
+        // Duplicating a fractional layout to build lead changes the sample cadence.
+        if (alternateBytes != 0 || kCapturePacedOutputLead <= 1) {
             (void)[self queueCapturePacedPlaybackWithRequests:playbackRequests count:playbackRequestCount];
         } else {
             uint32_t desiredLead = kCapturePacedOutputLead;
@@ -6550,32 +6674,25 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 #endif
 }
 
-- (void)softResetPlaybackPipelineWithScheduleReset:(BOOL)scheduleReset
+// Only the USB queue owns the packed playback state.
+- (BOOL)resetPlaybackPreparationIfPending
 {
-    OutputTimelineClear(&_outputTimeline);
+    if (!atomic_exchange_explicit(&_idlePlaybackResetPending, false, memory_order_acq_rel)) {
+        return NO;
+    }
     memset(_outputFrameBytes, 0, sizeof(_outputFrameBytes));
     memset(_outputLastFrame, 0, sizeof(_outputLastFrame));
     _outputByteInFrame = OPENA8DJ_OUTPUT_START_BYTE;
+    atomic_store_explicit(&_publishedOutputByteInFrame, _outputByteInFrame, memory_order_relaxed);
     _outputFrameLoaded = false;
     _outputPlaybackPrimed = false;
     _outputHasStartedPlayback = false;
-    atomic_store(&_idlePlaybackGateActive, true);
-    _idlePlaybackSilentFrames = 0;
     _outputLastFrameValid = false;
     _outputReplayRunFrames = 0;
     _outputElasticCorrectionCountdown = 0;
     _outputPrefetchIndex = 0;
     _outputPrefetchCount = 0;
-    _pendingPlaybackRequestCount = 0;
-#if OPENA8DJ_HAL_PREPARED_USB_SUBMIT_RUNTIME
-    atomic_store(&_preparedPlaybackSequenceAtomic, 0);
-#endif
-    if (scheduleReset) {
-        _playbackScheduleValid = false;
-        _nextPlaybackFrameNumber = 0;
-        [self addStreamStatAtOffset:offsetof(OpenA8DJStreamStatsPayload, playbackScheduleOutOfWindow)
-                               value:1];
-    }
+    return YES;
 }
 
 - (void)resyncPlaybackSchedule
@@ -6621,8 +6738,8 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
         [self addStreamStatAtOffset:offsetof(OpenA8DJStreamStatsPayload, playbackScheduleResets)
                                value:1];
     }
-    uint64_t firstFrame = _nextPlaybackFrameNumber;
-    _nextPlaybackFrameNumber += count;
+    uint64_t firstFrame = atomic_load_explicit(&_nextPlaybackFrameNumber, memory_order_relaxed);
+    atomic_store_explicit(&_nextPlaybackFrameNumber, firstFrame + count, memory_order_relaxed);
     return firstFrame;
 #else
     (void)count;
@@ -6718,6 +6835,14 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
         return NO;
     }
 
+#if OPENA8DJ_IDLE_PLAYBACK_GATE
+    if (atomic_load_explicit(&_idlePlaybackGateActive, memory_order_acquire)) {
+        return YES;
+    }
+    if ([self resetPlaybackPreparationIfPending]) {
+        _pendingPlaybackRequestCount = 0;
+    }
+#endif
     while (count > 0) {
         if (_pendingPlaybackRequestCount > 0) {
             NSUInteger room = kPlaybackIsoFramesPerTransfer - _pendingPlaybackRequestCount;
@@ -6771,7 +6896,11 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
         return NO;
     }
 #if OPENA8DJ_IDLE_PLAYBACK_GATE
-    if (atomic_load(&_idlePlaybackGateActive)) {
+    if (atomic_load_explicit(&_idlePlaybackGateActive, memory_order_acquire)) {
+        return YES;
+    }
+    if ([self resetPlaybackPreparationIfPending] && _pendingPlaybackRequestCount != 0) {
+        _pendingPlaybackRequestCount = 0;
         return YES;
     }
 #endif
@@ -6889,6 +7018,7 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 #if OPENA8DJ_ENABLE_HOT_PATH_TIMING
     uint64_t hotPathPlaybackEnqueueStartTime = mach_absolute_time();
 #endif
+    atomic_store_explicit(&_publishedOutputByteInFrame, _outputByteInFrame, memory_order_relaxed);
     atomic_fetch_add_explicit(&_playbackSubmitAttemptsAtomic, 1, memory_order_relaxed);
     BOOL queued = [self submitPlaybackTransfer:transfer
                                    transactions:transactions
@@ -7303,10 +7433,12 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 #if OPENA8DJ_OUTPUT_ONLY_NO_CAPTURE_ISOC
     bool wasActive = atomic_exchange(&_inputDecodeActive, nextActive);
     if (nextActive && !wasActive && atomic_load(&_streaming) && _queue != nil) {
+        uint_fast64_t generation = atomic_load(&_streamGeneration);
         __weak OpenA8DJUSBEngine *weakSelf = self;
         dispatch_async(_queue, ^{
             OpenA8DJUSBEngine *strongSelf = weakSelf;
-            if (strongSelf != nil && [strongSelf captureISOEnabled]) {
+            if (strongSelf != nil && atomic_load(&strongSelf->_streamGeneration) == generation &&
+                [strongSelf captureISOEnabled]) {
                 [strongSelf queueInitialCaptureTransfers];
             }
         });
@@ -7325,26 +7457,37 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
     if (channels != kChannels || inInterleaved == NULL) {
         return;
     }
+#if OPENA8DJ_ENABLE_TRACE || OPENA8DJ_IDLE_PLAYBACK_GATE
     float peak = 0.0f;
-    for (uint32_t frame = 0; frame < frames; frame++) {
-        for (uint32_t channel = 0; channel < channels; channel++) {
-            float value = fabsf(inInterleaved[(size_t)frame * channels + channel]);
-            if (value > peak) {
-                peak = value;
+    size_t sampleCount = (size_t)frames * channels;
+    for (size_t sample = 0; sample < sampleCount; sample++) {
+        float magnitude = fabsf(inInterleaved[sample]);
+        if (magnitude > peak) {
+            peak = magnitude;
+#if !OPENA8DJ_ENABLE_TRACE
+            if (peak > OPENA8DJ_IDLE_PLAYBACK_GATE_THRESHOLD) {
+                break;
             }
+#endif
         }
     }
+#endif
 #if !OPENA8DJ_ENABLE_OUTPUT_FIFO
     bool writeTimelineSilence = false;
 #endif
 #if OPENA8DJ_IDLE_PLAYBACK_GATE
+    bool resumePlayback = false;
     if (peak <= OPENA8DJ_IDLE_PLAYBACK_GATE_THRESHOLD) {
         _idlePlaybackSilentFrames += frames;
         if (atomic_load(&_idlePlaybackGateActive) ||
             _idlePlaybackSilentFrames >= (uint64_t)kIdlePlaybackGateHoldFrames) {
             if (!atomic_exchange(&_idlePlaybackGateActive, true)) {
-                [self softResetPlaybackPipelineWithScheduleReset:NO];
+#if !OPENA8DJ_ENABLE_OUTPUT_FIFO
+                OutputTimelineClear(&_outputTimeline);
+#endif
+                atomic_store_explicit(&_idlePlaybackResetPending, true, memory_order_release);
             }
+            _idlePlaybackSilentFrames = 0;
             return;
         }
 #if !OPENA8DJ_ENABLE_OUTPUT_FIFO
@@ -7352,7 +7495,7 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 #endif
     } else {
         _idlePlaybackSilentFrames = 0;
-        atomic_store(&_idlePlaybackGateActive, false);
+        resumePlayback = atomic_load(&_idlePlaybackGateActive);
     }
 #endif
 #if OPENA8DJ_ENABLE_DIAGNOSTIC_CAPTURE
@@ -7403,6 +7546,11 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
                                value:1];
     }
 #endif
+#if OPENA8DJ_IDLE_PLAYBACK_GATE
+    if (resumePlayback) {
+        atomic_store_explicit(&_idlePlaybackGateActive, false, memory_order_release);
+    }
+#endif
 #if OPENA8DJ_ENABLE_DIAGNOSTIC_CAPTURE
     uint16_t diagnosticFlags = 0;
     if (sampleTimeValid) diagnosticFlags |= kDiagnosticFlagSampleTimeValid;
@@ -7425,10 +7573,11 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 #endif
 #if !OPENA8DJ_PLAYBACK_CAPTURE_PACED || OPENA8DJ_OUTPUT_ONLY_NO_CAPTURE_ISOC || OPENA8DJ_CAPTURE_PACED_PLAYBACK_REFILL
     if (atomic_load(&_streaming) && _queue != nil) {
+        uint_fast64_t generation = atomic_load(&_streamGeneration);
         __weak OpenA8DJUSBEngine *weakSelf = self;
         dispatch_async(_queue, ^{
             OpenA8DJUSBEngine *strongSelf = weakSelf;
-            if (strongSelf != nil) {
+            if (strongSelf != nil && atomic_load(&strongSelf->_streamGeneration) == generation) {
                 [strongSelf fillPlaybackQueue];
             }
         });
@@ -7450,6 +7599,18 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 static pthread_mutex_t gEngineMutex = PTHREAD_MUTEX_INITIALIZER;
 static OpenA8DJUSBEngine *gEngine = nil;
 
+// A writer waits for any current audio callbacks to finish before detaching
+// the engine. USB commands and retirement waits run outside this lock.
+static pthread_rwlock_t gAudioEngineLock = PTHREAD_RWLOCK_INITIALIZER;
+static OpenA8DJUSBEngine *gAudioEngine = nil;
+
+static void PublishAudioEngine(OpenA8DJUSBEngine *engine)
+{
+    pthread_rwlock_wrlock(&gAudioEngineLock);
+    gAudioEngine = engine;
+    pthread_rwlock_unlock(&gAudioEngineLock);
+}
+
 bool OpenA8DJUSBStart(double sampleRate)
 {
     pthread_mutex_lock(&gEngineMutex);
@@ -7459,6 +7620,9 @@ bool OpenA8DJUSBStart(double sampleRate)
     BOOL ok = gEngine != nil &&
         (fabs(gEngine.sampleRate - sampleRate) <= 0.5 ||
          [gEngine configureIdleSampleRate:sampleRate]) && [gEngine start];
+    if (ok && gAudioEngine != gEngine) {
+        PublishAudioEngine(gEngine);
+    }
     pthread_mutex_unlock(&gEngineMutex);
     return ok;
 }
@@ -7466,6 +7630,7 @@ bool OpenA8DJUSBStart(double sampleRate)
 bool OpenA8DJUSBSetSampleRate(double sampleRate)
 {
     pthread_mutex_lock(&gEngineMutex);
+    PublishAudioEngine(nil);
     BOOL ok = gEngine == nil ||
         ([gEngine stop] && [gEngine configureIdleSampleRate:sampleRate]);
     pthread_mutex_unlock(&gEngineMutex);
@@ -7496,28 +7661,24 @@ bool OpenA8DJUSBDevicePresent(void)
 
 void OpenA8DJUSBSetInputDecodeActive(bool active)
 {
-    pthread_mutex_lock(&gEngineMutex);
-    OpenA8DJUSBEngine *engine = gEngine;
-    pthread_mutex_unlock(&gEngineMutex);
-    if (engine != nil) {
-        [engine setInputDecodeActive:active ? YES : NO];
+    if (pthread_rwlock_tryrdlock(&gAudioEngineLock) == 0) {
+        [gAudioEngine setInputDecodeActive:active ? YES : NO];
+        pthread_rwlock_unlock(&gAudioEngineLock);
     }
 }
 
 bool OpenA8DJUSBApplyPlaybackProfile(void)
 {
     pthread_mutex_lock(&gEngineMutex);
-    OpenA8DJUSBEngine *engine = gEngine;
+    BOOL ok = [gEngine applyPlaybackProfileDefaults];
     pthread_mutex_unlock(&gEngineMutex);
-    if (engine == nil) {
-        return false;
-    }
-    return [engine applyPlaybackProfileDefaults];
+    return ok;
 }
 
 bool OpenA8DJUSBStop(void)
 {
     pthread_mutex_lock(&gEngineMutex);
+    PublishAudioEngine(nil);
     BOOL stopped = gEngine == nil || [gEngine stop];
     pthread_mutex_unlock(&gEngineMutex);
     return stopped;
@@ -7526,6 +7687,7 @@ bool OpenA8DJUSBStop(void)
 void OpenA8DJUSBClose(void)
 {
     pthread_mutex_lock(&gEngineMutex);
+    PublishAudioEngine(nil);
     if ([gEngine close]) {
         gEngine = nil;
     }
@@ -7534,43 +7696,48 @@ void OpenA8DJUSBClose(void)
 
 bool OpenA8DJUSBGetClockAnchor(OpenA8DJUSBClockAnchor *outAnchor)
 {
-    pthread_mutex_lock(&gEngineMutex);
-    OpenA8DJUSBEngine *engine = gEngine;
-    pthread_mutex_unlock(&gEngineMutex);
-    if (engine == nil) {
-        if (outAnchor != NULL) {
-            memset(outAnchor, 0, sizeof(*outAnchor));
-        }
+    if (outAnchor == NULL) {
         return false;
     }
-    return [engine getClockAnchor:outAnchor];
+    memset(outAnchor, 0, sizeof(*outAnchor));
+    if (pthread_rwlock_tryrdlock(&gAudioEngineLock) != 0) {
+        return false;
+    }
+    BOOL valid = [gAudioEngine getClockAnchor:outAnchor];
+    pthread_rwlock_unlock(&gAudioEngineLock);
+    return valid;
 }
 
 bool OpenA8DJUSBGetDiagnostics(OpenA8DJUSBDiagnostics *outDiagnostics)
 {
-    pthread_mutex_lock(&gEngineMutex);
-    OpenA8DJUSBEngine *engine = gEngine;
-    pthread_mutex_unlock(&gEngineMutex);
-    if (engine == nil) {
-        if (outDiagnostics != NULL) {
-            memset(outDiagnostics, 0, sizeof(*outDiagnostics));
-            outDiagnostics->size = (uint32_t)sizeof(*outDiagnostics);
-        }
+    if (outDiagnostics == NULL) {
         return false;
     }
-    return [engine getDiagnostics:outDiagnostics];
+    pthread_mutex_lock(&gEngineMutex);
+    BOOL ok = [gEngine getDiagnostics:outDiagnostics];
+    pthread_mutex_unlock(&gEngineMutex);
+    if (!ok) {
+        memset(outDiagnostics, 0, sizeof(*outDiagnostics));
+        outDiagnostics->size = (uint32_t)sizeof(*outDiagnostics);
+    }
+    return ok;
 }
 
 uint32_t OpenA8DJUSBReadInput(float *outInterleaved, uint32_t frames, uint32_t channels)
 {
-    pthread_mutex_lock(&gEngineMutex);
-    OpenA8DJUSBEngine *engine = gEngine;
-    pthread_mutex_unlock(&gEngineMutex);
-    if (engine == nil) {
-        memset(outInterleaved, 0, (size_t)frames * channels * sizeof(float));
+    if (outInterleaved == NULL) {
         return 0;
     }
-    return [engine readInput:outInterleaved frames:frames channels:channels];
+    if (pthread_rwlock_tryrdlock(&gAudioEngineLock) == 0) {
+        if (gAudioEngine != nil) {
+            uint32_t read = [gAudioEngine readInput:outInterleaved frames:frames channels:channels];
+            pthread_rwlock_unlock(&gAudioEngineLock);
+            return read;
+        }
+        pthread_rwlock_unlock(&gAudioEngineLock);
+    }
+    memset(outInterleaved, 0, (size_t)frames * channels * sizeof(float));
+    return 0;
 }
 
 void OpenA8DJUSBWriteOutput(const float *inInterleaved, uint32_t frames, uint32_t channels)
@@ -7584,15 +7751,13 @@ void OpenA8DJUSBWriteOutputAtSampleTime(const float *inInterleaved,
                                         double sampleTime,
                                         bool sampleTimeValid)
 {
-    pthread_mutex_lock(&gEngineMutex);
-    OpenA8DJUSBEngine *engine = gEngine;
-    pthread_mutex_unlock(&gEngineMutex);
-    if (engine != nil) {
-        [engine writeOutput:inInterleaved
-                     frames:frames
-                   channels:channels
-                 sampleTime:sampleTime
-            sampleTimeValid:sampleTimeValid ? YES : NO];
+    if (pthread_rwlock_tryrdlock(&gAudioEngineLock) == 0) {
+        [gAudioEngine writeOutput:inInterleaved
+                          frames:frames
+                        channels:channels
+                      sampleTime:sampleTime
+                 sampleTimeValid:sampleTimeValid ? YES : NO];
+        pthread_rwlock_unlock(&gAudioEngineLock);
     }
 }
 

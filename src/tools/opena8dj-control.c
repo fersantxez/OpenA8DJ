@@ -318,6 +318,9 @@ typedef struct OpenA8DJStreamStatsPayload {
     uint64_t captureRingAgeTicks;
     uint64_t captureRingPeakAgeTicks;
     double captureRingTicksPerSecond;
+    uint64_t captureNominalSizeTransactions;
+    uint64_t captureAlternateSizeTransactions;
+    uint64_t captureRejectedSizeTransactions;
 } __attribute__((packed)) OpenA8DJStreamStatsPayload;
 
 typedef struct OpenA8DJTransferLedgerRequest {
@@ -1673,6 +1676,12 @@ static void PrintStreamStats(const OpenA8DJStreamStatsPayload *stats, size_t pay
                stats->captureRingAgeTicks * msPerTick,
                stats->captureRingPeakAgeTicks * msPerTick);
     }
+    if (STREAM_STATS_HAS_FIELD(payloadLength, captureRejectedSizeTransactions)) {
+        printf("  capture-fractional-size: upper=%llu lower=%llu rejected=%llu\n",
+               (unsigned long long)stats->captureNominalSizeTransactions,
+               (unsigned long long)stats->captureAlternateSizeTransactions,
+               (unsigned long long)stats->captureRejectedSizeTransactions);
+    }
     printf("  output-level:           peak=%.6f near-clip=%llu clipped=%llu\n",
            stats->outputPeak,
            (unsigned long long)stats->outputNearClipSamples,
@@ -1838,6 +1847,14 @@ static void PrintStreamStats(const OpenA8DJStreamStatsPayload *stats, size_t pay
     printf("captureStatusFailures=%llu\n", (unsigned long long)stats->captureStatusFailures);
     printf("captureZeroCompleteTransactions=%llu\n", (unsigned long long)stats->captureZeroCompleteTransactions);
     printf("captureExpectedTransactions=%llu\n", (unsigned long long)stats->captureExpectedTransactions);
+    if (STREAM_STATS_HAS_FIELD(payloadLength, captureRejectedSizeTransactions)) {
+        printf("captureNominalSizeTransactions=%llu\n",
+               (unsigned long long)stats->captureNominalSizeTransactions);
+        printf("captureAlternateSizeTransactions=%llu\n",
+               (unsigned long long)stats->captureAlternateSizeTransactions);
+        printf("captureRejectedSizeTransactions=%llu\n",
+               (unsigned long long)stats->captureRejectedSizeTransactions);
+    }
     printf("captureOtherByteCountTransactions=%llu\n", (unsigned long long)stats->captureOtherByteCountTransactions);
     printf("captureShortTransfers=%llu\n", (unsigned long long)stats->captureShortTransfers);
     printf("filteredCaptureTransactions=%llu\n", (unsigned long long)stats->filteredCaptureTransactions);

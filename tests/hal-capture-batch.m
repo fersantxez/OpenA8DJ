@@ -1,6 +1,7 @@
 // Exercise the macOS decoder and FIFO without opening the USB device.
 #import <objc/runtime.h>
 #define OPENA8DJ_INPUT_SPSC_RING 0
+#define OPENA8DJ_CLOCK_DRIFT_TOLERANCE 0
 #define OPENA8DJ_ENABLE_INPUT_DECODE 1
 #define OPENA8DJ_ENABLE_INPUT_CHECKS 0
 #import "../src/hal/OpenA8DJUSB.m"
@@ -36,10 +37,57 @@ static void CheckRingOverflow(void)
     assert(ring.captureStats.shortReadFrames == 1);
     assert(ring.captureStats.writeCalls == 2);
 
+    assert(RingWriteWithDropped(&ring, input, 1, &dropped, timestamp) == 1);
+    assert(RingWriteWithDropped(&ring, input, 6, &dropped, timestamp) == 6);
+    assert(dropped == 3 && ring.captureStats.droppedFrames == 4);
+    assert(RingRead(&ring, output, 4, false) == 4);
+    assert(memcmp(output, input + 4, 8 * sizeof(float)) == 0);
+
     RingClear(&ring);
     assert(RingRead(&ring, output, 5, true) == 0);
     assert(ring.captureStats.timedReads == 0 && ring.captureStats.writeCalls == 0);
     RingDestroy(&ring);
+}
+
+static void CheckCapturePacketSizes(void)
+{
+    CaiaqDeviceSpec spec = {
+        .numAnalogAudioIn = 8,
+        .numAnalogAudioOut = 8,
+        .dataAlignment = 2,
+    };
+    assert(CalculateBytesPerPacket(&spec, 44100) == 192);
+    assert(AlternateCapturePacketBytes(&spec, 44100) == 160);
+    assert(CalculateBytesPerPacket(&spec, 48000) == 192);
+    assert(AlternateCapturePacketBytes(&spec, 48000) == 0);
+    assert(CalculateBytesPerPacket(&spec, 88200) == 384);
+    assert(AlternateCapturePacketBytes(&spec, 88200) == 352);
+    assert(CalculateBytesPerPacket(&spec, 96000) == 384);
+    assert(AlternateCapturePacketBytes(&spec, 96000) == 0);
+}
+
+static void CheckPlaybackTimelineReset(void)
+{
+    OutputTimelineRing ring;
+    OutputTimelineInit(&ring, 8, 2);
+    const float first[] = {1, -1, 2, -2, 3, -3};
+    const float second[] = {4, -4};
+    float output[6];
+    bool haveFrame[3];
+    bool startupSilence[3];
+
+    OutputTimelineWrite(&ring, first, 3, 10, true, 1, 1, 1, NULL, NULL, NULL);
+    OutputTimelineClear(&ring);
+    assert(OutputTimelineReadFrames(&ring, output, 1, 2, haveFrame, startupSilence, NULL) == 1);
+    assert(!haveFrame[0] && startupSilence[0]);
+    assert(output[0] == 0 && output[1] == 0);
+
+    OutputTimelineWrite(&ring, second, 1, 11, true, 1, 1, 1, NULL, NULL, NULL);
+    assert(OutputTimelineReadFrames(&ring, output, 3, 2, haveFrame, startupSilence, NULL) == 3);
+    assert(!haveFrame[0] && startupSilence[0]);
+    assert(haveFrame[1] && output[2] == 4 && output[3] == -4);
+    assert(!haveFrame[2] && output[4] == 0 && output[5] == 0);
+    OutputTimelineDestroy(&ring);
 }
 
 static int32_t SampleValue(uint32_t frame, uint32_t channel)
@@ -93,6 +141,8 @@ int main(void)
 {
     @autoreleasepool {
         CheckRingOverflow();
+        CheckCapturePacketSizes();
+        CheckPlaybackTimelineReset();
         CheckDecodeAcrossTransactions();
     }
     puts("HAL capture batch OK");
