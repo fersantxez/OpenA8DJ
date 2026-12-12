@@ -16,6 +16,7 @@
 #endif
 
 #include <math.h>
+#include <os/log.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -3631,7 +3632,7 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 {
     io_service_t deviceService = FindDeviceService();
     if (deviceService == IO_OBJECT_NULL) {
-        USBTrace("Audio 8 DJ USB device not found");
+        os_log_error(OS_LOG_DEFAULT, "OpenA8DJ Audio 8 DJ USB device not found");
         return NO;
     }
 
@@ -3643,19 +3644,19 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
                                          interestHandler:nil];
     IOObjectRelease(deviceService);
     if (_device == nil) {
-        USBTrace("open device failed: %s", NSErrorText(error));
+        os_log_error(OS_LOG_DEFAULT, "OpenA8DJ open device failed: %{public}s", NSErrorText(error));
         return NO;
     }
 
     error = nil;
     if (![_device configureWithValue:kConfigurationValue matchInterfaces:YES error:&error]) {
-        USBTrace("configure failed: %s", NSErrorText(error));
+        os_log_error(OS_LOG_DEFAULT, "OpenA8DJ configure failed: %{public}s", NSErrorText(error));
         return NO;
     }
 
     io_service_t interfaceService = FindInterfaceServiceWithRetry(2.0);
     if (interfaceService == IO_OBJECT_NULL) {
-        USBTrace("interface service not found");
+        os_log_error(OS_LOG_DEFAULT, "OpenA8DJ interface service not found");
         return NO;
     }
 
@@ -3667,7 +3668,7 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
                                               interestHandler:nil];
     IOObjectRelease(interfaceService);
     if (_interface == nil) {
-        USBTrace("open interface failed: %s", NSErrorText(error));
+        os_log_error(OS_LOG_DEFAULT, "OpenA8DJ open interface failed: %{public}s", NSErrorText(error));
         return NO;
     }
 
@@ -3682,18 +3683,18 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 
     error = nil;
     if (![_interface selectAlternateSetting:kAlternateSetting error:&error]) {
-        USBTrace("select alt failed: %s", NSErrorText(error));
+        os_log_error(OS_LOG_DEFAULT, "OpenA8DJ select alt failed: %{public}s", NSErrorText(error));
         return NO;
     }
 
     _bulkOutPipe = [_interface copyPipeWithAddress:kEndpointControlOut error:&error];
     if (_bulkOutPipe == nil) {
-        USBTrace("open bulk OUT failed: %s", NSErrorText(error));
+        os_log_error(OS_LOG_DEFAULT, "OpenA8DJ open bulk OUT failed: %{public}s", NSErrorText(error));
         return NO;
     }
     _bulkInPipe = [_interface copyPipeWithAddress:kEndpointControlIn error:&error];
     if (_bulkInPipe == nil) {
-        USBTrace("open bulk IN failed: %s", NSErrorText(error));
+        os_log_error(OS_LOG_DEFAULT, "OpenA8DJ open bulk IN failed: %{public}s", NSErrorText(error));
         return NO;
     }
 
@@ -3711,6 +3712,7 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
     });
 
     if (![self getDeviceInfo]) {
+        os_log_error(OS_LOG_DEFAULT, "OpenA8DJ device info handshake failed");
         return NO;
     }
     (void)[self readControls];
@@ -3718,12 +3720,12 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
 
     _capturePipe = [_interface copyPipeWithAddress:kEndpointIsoCapture error:&error];
     if (_capturePipe == nil) {
-        USBTrace("open isoc IN failed: %s", NSErrorText(error));
+        os_log_error(OS_LOG_DEFAULT, "OpenA8DJ open isoc IN failed: %{public}s", NSErrorText(error));
         return NO;
     }
     _playbackPipe = [_interface copyPipeWithAddress:kEndpointIsoPlayback error:&error];
     if (_playbackPipe == nil) {
-        USBTrace("open isoc OUT failed: %s", NSErrorText(error));
+        os_log_error(OS_LOG_DEFAULT, "OpenA8DJ open isoc OUT failed: %{public}s", NSErrorText(error));
         return NO;
     }
     [self startIPCServer];
@@ -5061,7 +5063,9 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
         // its previous socket can still be on disk without a listener.
         if (errno != EADDRINUSE || !RemoveStaleIPCSocket(&address) ||
             bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
-            USBTrace("IPC bind failed errno=%d %s", errno, strerror(errno));
+            int bindError = errno;
+            os_log_error(OS_LOG_DEFAULT, "OpenA8DJ control socket bind failed: %{public}d",
+                         bindError);
             close(fd);
             return;
         }
@@ -5172,6 +5176,8 @@ static bool OpenA8DJDiagnosticPath(char *buffer, size_t bufferSize, const char *
     }
     [self resetAudioParamsBeforeStream];
     if (![self setAudioParamsForRate:_sampleRate]) {
+        os_log_error(OS_LOG_DEFAULT, "OpenA8DJ audio parameters handshake failed at %{public}.0f Hz",
+                     (double)_sampleRate);
         [self close];
         return NO;
     }
