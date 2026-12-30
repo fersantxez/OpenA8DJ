@@ -245,31 +245,149 @@ static void ResetAudioKeepalive(void)
     gAudioIOProcID = NULL;
 }
 
-static void PublishMIDIFromDevice(const uint8_t *bytes, uint16_t length)
+static void EmitMIDIMessage(const uint8_t *bytes, uint16_t length)
 {
     if (gMIDISource == 0 || bytes == NULL || length == 0) {
         return;
     }
+    Byte packetStorage[sizeof(MIDIPacketList) + 512];
+    MIDIPacketList *packetList = (MIDIPacketList *)packetStorage;
+    MIDIPacket *packet = MIDIPacketListInit(packetList);
+    packet = MIDIPacketListAdd(packetList,
+                               sizeof(packetStorage),
+                               packet,
+                               mach_absolute_time(),
+                               length,
+                               bytes);
+    if (packet != NULL) {
+        MIDIReceived(gMIDISource, packetList);
+    }
+}
 
-    uint16_t offset = 0;
-    while (offset < length) {
-        uint16_t chunk = length - offset;
-        if (chunk > 256) {
-            chunk = 256;
+/*
+ * The device delivers the DIN byte stream in arbitrary fragments (often one
+ * byte per EP1 report). CoreMIDI needs complete messages per packet, so the
+ * stream is reassembled here: running status, SysEx and interleaved
+ * real-time bytes are handled.
+ */
+enum { kSysExChunk = 256 };
+static uint8_t gRunningStatus = 0;
+static uint8_t gMessage[3];
+static uint8_t gMessageLength = 0;
+static uint8_t gMessageExpected = 0;
+static bool gInSysEx = false;
+static uint8_t gSysEx[kSysExChunk];
+static uint16_t gSysExLength = 0;
+
+static uint8_t MIDIDataBytesForStatus(uint8_t status)
+{
+    switch (status & 0xF0) {
+        case 0xC0:
+        case 0xD0:
+            return 1;
+        case 0x80:
+        case 0x90:
+        case 0xA0:
+        case 0xB0:
+        case 0xE0:
+            return 2;
+        default:
+            break;
+    }
+    switch (status) {
+        case 0xF1:
+        case 0xF3:
+            return 1;
+        case 0xF2:
+            return 2;
+        default:
+            return 0;
+    }
+}
+
+static void FlushSysEx(void)
+{
+    if (gSysExLength > 0) {
+        EmitMIDIMessage(gSysEx, gSysExLength);
+        gSysExLength = 0;
+    }
+}
+
+static void ParseMIDIByte(uint8_t byte)
+{
+    if (byte >= 0xF8) {
+        // Real-time messages may appear anywhere, even inside other messages.
+        EmitMIDIMessage(&byte, 1);
+        return;
+    }
+
+    if (byte & 0x80) {
+        if (gInSysEx) {
+            if (gSysExLength >= kSysExChunk) {
+                FlushSysEx();
+            }
+            gSysEx[gSysExLength++] = 0xF7;
+            FlushSysEx();
+            gInSysEx = false;
+            if (byte == 0xF7) {
+                return;
+            }
         }
-        Byte packetStorage[sizeof(MIDIPacketList) + 512];
-        MIDIPacketList *packetList = (MIDIPacketList *)packetStorage;
-        MIDIPacket *packet = MIDIPacketListInit(packetList);
-        packet = MIDIPacketListAdd(packetList,
-                                   sizeof(packetStorage),
-                                   packet,
-                                   mach_absolute_time(),
-                                   chunk,
-                                   bytes + offset);
-        if (packet != NULL) {
-            MIDIReceived(gMIDISource, packetList);
+        if (byte == 0xF0) {
+            gInSysEx = true;
+            gSysExLength = 0;
+            gSysEx[gSysExLength++] = byte;
+            gRunningStatus = 0;
+            gMessageLength = 0;
+            return;
         }
-        offset += chunk;
+        if (byte == 0xF7) {
+            return; // Stray end of SysEx.
+        }
+
+        uint8_t expected = MIDIDataBytesForStatus(byte);
+        gRunningStatus = (byte < 0xF0) ? byte : 0;
+        if (expected == 0) {
+            EmitMIDIMessage(&byte, 1); // Tune request and undefined commons.
+            gMessageLength = 0;
+            return;
+        }
+        gMessage[0] = byte;
+        gMessageLength = 1;
+        gMessageExpected = expected;
+        return;
+    }
+
+    // Data byte.
+    if (gInSysEx) {
+        if (gSysExLength >= kSysExChunk) {
+            FlushSysEx();
+        }
+        gSysEx[gSysExLength++] = byte;
+        return;
+    }
+    if (gMessageLength == 0) {
+        if (gRunningStatus == 0) {
+            return; // Orphan data byte.
+        }
+        gMessage[0] = gRunningStatus;
+        gMessageLength = 1;
+        gMessageExpected = MIDIDataBytesForStatus(gRunningStatus);
+    }
+    gMessage[gMessageLength++] = byte;
+    if (gMessageLength == gMessageExpected + 1) {
+        EmitMIDIMessage(gMessage, gMessageLength);
+        gMessageLength = 0;
+    }
+}
+
+static void PublishMIDIFromDevice(const uint8_t *bytes, uint16_t length)
+{
+    if (bytes == NULL) {
+        return;
+    }
+    for (uint16_t i = 0; i < length; i++) {
+        ParseMIDIByte(bytes[i]);
     }
 }
 
@@ -297,7 +415,7 @@ static bool CreateMIDIEndpoints(void)
         return false;
     }
 
-    status = MIDISourceCreate(gMIDIClient, CFSTR("Open Audio 8 DJ MIDI Out"), &gMIDISource);
+    status = MIDISourceCreate(gMIDIClient, CFSTR("Open Audio 8 DJ MIDI In"), &gMIDISource);
     if (status != noErr) {
         fprintf(stderr, "MIDISourceCreate failed: %d\n", (int)status);
         MIDIClientDispose(gMIDIClient);
@@ -307,7 +425,7 @@ static bool CreateMIDIEndpoints(void)
 
     MIDIEndpointRef destination = 0;
     status = MIDIDestinationCreate(gMIDIClient,
-                                   CFSTR("Open Audio 8 DJ MIDI In"),
+                                   CFSTR("Open Audio 8 DJ MIDI Out"),
                                    MIDIDestinationRead,
                                    NULL,
                                    &destination);
@@ -322,10 +440,10 @@ static bool CreateMIDIEndpoints(void)
 
     MIDIObjectSetStringProperty(gMIDISource,
                                 kMIDIPropertyDisplayName,
-                                CFSTR("Open Audio 8 DJ MIDI Out"));
+                                CFSTR("Open Audio 8 DJ MIDI In"));
     MIDIObjectSetStringProperty(destination,
                                 kMIDIPropertyDisplayName,
-                                CFSTR("Open Audio 8 DJ MIDI In"));
+                                CFSTR("Open Audio 8 DJ MIDI Out"));
     return true;
 }
 
